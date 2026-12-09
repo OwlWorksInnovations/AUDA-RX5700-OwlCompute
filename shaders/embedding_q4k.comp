@@ -23,11 +23,13 @@ uint get_byte(uvec4 hdr, int idx) {
 
 void main() {
     const int b = int(gl_WorkGroupID.x);
+    const int r = int(gl_WorkGroupID.y);
     const int l = int(gl_LocalInvocationID.x);  // 0..255
     const int nb = pc.H >> 8;
     if (b >= nb) return;
 
-    const int tid_tok = (pc.tok_slot >= 0) ? tok_buf[pc.tok_slot] : pc.token_id;
+    const int tid_tok = (pc.tok_slot == -2) ? tok_buf[r]
+                      : ((pc.tok_slot >= 0) ? tok_buf[pc.tok_slot] : pc.token_id);
     const int wb4 = (tid_tok * nb + b) * 9;
     const uvec4 hdr = w4[wb4];
     const vec2 dm = unpackHalf2x16(hdr.x);
@@ -52,5 +54,5 @@ void main() {
     const uint word = qv[(byte_off >> 2) & 3];
     const uint qb = (word >> ((byte_off & 3) * 8)) & 0xFFu;
     const float q = float(is_hi == 0 ? (qb & 0xFu) : (qb >> 4));
-    o[(b << 8) + l] = fma(dm.x * float(sc), q, -dm.y * float(m));
+    o[r * pc.H + (b << 8) + l] = fma(dm.x * float(sc), q, -dm.y * float(m));
 }

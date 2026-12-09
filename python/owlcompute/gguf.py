@@ -459,6 +459,10 @@ class GGUFModel:
         pos0 = self.pos
         if pos0 + T > self.max_seq:
             raise RuntimeError(f"Sequence length {pos0 + T} exceeds max_seq={self.max_seq}")
+        if self._runner is not None and not self._has_lora and 1 < T <= 1024:
+            logits = self._runner.prefill(ids, pos0, self.vocab)
+            self.pos += T
+            return logits
         h = self._embed(ids)
         for layer in self.layers:
             xn = owl.rms_norm(h, layer.ln1, self.eps)

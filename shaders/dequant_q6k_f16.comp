@@ -1,0 +1,53 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Fast Q6_K -> FP16 dequantizer for GGUF prefill GEMM:
+// W [N, K] in Q6_K (210 bytes = 105 uint16 per 256 elements) -> Out [N, K] in FP16 (uint = 2x fp16).
+// Grid: (K / 256, N, 1), local_size = (64, 1, 1): 1 workgroup = 1 super-block (256 elements).
+// Each thread produces 4 elements (2x uint = 4x fp16), 100% coalesced writes!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W16 { uint16_t w16[]; };
+layout(std430, binding = 1) writeonly buffer Out2 { uint o2[]; };
+
+layout(push_constant) uniform Push {
+    int N;
+    int K;
+} pc;
+
+void main() {
+    const uint b = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint nb = uint(pc.K) >> 8;
+    if (b >= nb || row >= uint(pc.N)) return;
+
+    const uint tid = gl_LocalInvocationID.x;  // 0..63
+    const uint h = tid >> 5;                  // 0..1 (128-element half)
+    const uint qhalf = (tid >> 4) & 1u;       // 0 -> (q1, q3), 1 -> (q2, q4)
+    const uint l2 = tid & 15u;                // 0..15 (2-element pair in 32-elem quarter)
+    const int is = int(l2 >> 3);              // 0..1
+    const int sh = is * 8;
+
+    const uint wb = (row * nb + b) * 105u;
+    const float d = unpackHalf2x16(uint(w16[wb + 104u])).x;
+    const uint ql = uint(w16[wb + h * 32u + qhalf * 16u + l2]);
+    const uint qh = uint(w16[wb + 64u + h * 16u + l2]);
+
+    const uint sb = wb + 96u + h * 4u;
+    const float sc_a = d * float(bitfieldExtract(int(uint(w16[sb + qhalf])), sh, 8));
+    const float sc_b = d * float(bitfieldExtract(int(uint(w16[sb + 2u + qhalf])), sh, 8));
+
+    const uint ql_lo = ql & 0xFFu, ql_hi = ql >> 8;
+    const uint qh_lo = (qh & 0xFFu) >> (qhalf * 2u);
+    const uint qh_hi = (qh >> 8)    >> (qhalf * 2u);
+
+    const float q_a0 = float(int((ql_lo & 0xFu) | ((qh_lo & 3u) << 4)) - 32);
+    const float q_a1 = float(int((ql_hi & 0xFu) | ((qh_hi & 3u) << 4)) - 32);
+    const float q_b0 = float(int((ql_lo >> 4)   | (((qh_lo >> 4) & 3u) << 4)) - 32);
+    const float q_b1 = float(int((ql_hi >> 4)   | (((qh_hi >> 4) & 3u) << 4)) - 32);
+
+    const uint out_base = ((row * nb + b) << 7) + h * 64u + qhalf * 16u;
+    o2[out_base + l2]       = packHalf2x16(vec2(q_a0 * sc_a, q_a1 * sc_a));
+    o2[out_base + 32u + l2] = packHalf2x16(vec2(q_b0 * sc_b, q_b1 * sc_b));
+}

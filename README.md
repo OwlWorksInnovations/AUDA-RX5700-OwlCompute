@@ -7,10 +7,10 @@ Vulkan Compute only — no ROCm, no DirectML, no CPU fallback.
 It trains full **Qwen2.5-1.5B-Instruct** LoRA adapters end-to-end on the RX 5700
 in ~5.5 GB VRAM at **~1,500–1,750+ tokens/s** (~1.8–1.9 s per 8-sequence step),
 up from 257 tok/s in the initial autograd implementation, with PEFT-compatible
-adapter checkpoints and llama.cpp GGUF export. It also runs **GGUF quantized LLM
-inference** (`Q4_K`/`Q6_K`/`Q8_0`/`F16`) directly in VRAM at **218 tok/s** on
-`Qwen2.5-1.5B-Instruct Q4_K_M` (**1.54× / +54% faster than `llama.cpp` Vulkan**
-on the same RX 5700), plus **YOLO/CNN vision ops** and **universal LoRA**.
+adapter checkpoints and llama.cpp GGUF export. It also runs **GGUF quantized LLM inference** (`Q4_K`/`Q6_K`/`Q8_0`/`F16`)
+directly in VRAM at **~2,000 tok/s prefill (+91%)** and **219 tok/s decode
+(+55%)** on `Qwen2.5-1.5B-Instruct Q4_K_M` vs `llama.cpp` Vulkan on the same
+RX 5700, plus **YOLO/CNN vision ops** and **universal LoRA**.
 
 ## Why Vulkan
 
@@ -441,15 +441,15 @@ Measured head-to-head on the same **AMD Radeon RX 5700** (128-token prompt +
 64-token greedy decode, all 29/29 layers on GPU, 935 MiB quantized weights in
 VRAM):
 
-| Engine / Revision | Decode (64 tok) | Throughput | vs `llama.cpp` Vulkan |
+| Engine / Revision | Prefill (128 tok) | Decode (64 tok) | vs `llama.cpp` Vulkan |
 |---|---:|---:|---:|
-| **`llama.cpp` Vulkan** (`n_gpu_layers=99`) | 452.5 ms | **141.4 tok/s** | 1.00× (baseline) |
-| OwlCompute v0 (initial Python loop + separate bias) | 1085.0 ms | 59.0 tok/s | 0.42× |
-| OwlCompute v4 (C++ `OwlGGUFRunner` + fused bias + Q4_K + SwiGLU) | 449.2 ms | 142.5 tok/s | 1.01× |
-| OwlCompute v5 (`write_mask` + host-visible `pidx` + `attn_kv` v2) | 383.5 ms | 166.9 tok/s | 1.18× |
-| OwlCompute v6 (4-wave RDNA1 WGs + `uint16_t` `matmul_q6k` / `wide`) | 331.5 ms | 193.1 tok/s | 1.37× |
-| OwlCompute v7 (pre-swizzled FP16 activations + Split-K `attn_kv`) | 309.8 ms | **206.6 tok/s** | **1.46×** *(token-by-token)* |
-| **OwlCompute v10 (GPU-chained `decode_greedy_batch`)** | **293.1 ms** | **218.3 tok/s** | **1.54× (+54.4%)** |
+| **`llama.cpp` Vulkan** (`n_gpu_layers=99`) | 122.5 ms (**1,044.5 tok/s**) | 452.5 ms (**141.4 tok/s**) | 1.00× / 1.00× (baseline) |
+| OwlCompute v0 (initial Python loop + separate bias) | ~450 ms (284 tok/s) | 1085.0 ms (59.0 tok/s) | 0.27× / 0.42× |
+| OwlCompute v4 (C++ `OwlGGUFRunner` + fused bias + Q4_K + SwiGLU) | 445 ms (288 tok/s) | 449.2 ms (142.5 tok/s) | 0.28× / 1.01× |
+| OwlCompute v6 (4-wave RDNA1 WGs + `write_mask` + `uint16_t` Q6_K) | 420 ms (305 tok/s) | 331.5 ms (193.1 tok/s) | 0.29× / 1.37× |
+| OwlCompute v7 (pre-swizzled FP16 activations + Split-K `attn_kv`) | 428 ms (299 tok/s) | 309.8 ms (**206.6 tok/s**) | 0.29× / **1.46×** *(token-by-token)* |
+| OwlCompute v10 (GPU-chained `decode_greedy_batch`) | 425 ms (301 tok/s) | 293.1 ms (218.3 tok/s) | 0.29× / 1.54× |
+| **OwlCompute v12 (`dequant_*_f16` + packed-FP16 GEMM + fused QKV)** | **64.1 ms (1,997.9 tok/s)** | **292.4 ms (218.9 tok/s)** | **1.91× (+91%) / 1.55× (+55%)** |
 
 Key RDNA1 decode optimizations:
 - **4-wave workgroups (`local_size = 32×4`, 0 B LDS)** across `Q4_K`/`Q6_K`/SwiGLU:

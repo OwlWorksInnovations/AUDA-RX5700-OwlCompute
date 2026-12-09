@@ -940,6 +940,11 @@ _lib.owl_gguf_decode_greedy_batch.argtypes = [
     ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
 ]
 _lib.owl_gguf_decode_greedy_batch.restype = ctypes.c_int
+_lib.owl_gguf_prefill.argtypes = [
+    ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+    ctypes.POINTER(ctypes.c_float),
+]
+_lib.owl_gguf_prefill.restype = ctypes.c_int
 
 
 class GGUFRunner:
@@ -973,6 +978,15 @@ class GGUFRunner:
             self._ptr, int(first_token_id), int(pos0), int(n_tokens), out
         ), "gguf_decode_greedy_batch")
         return [int(out[i]) for i in range(n_tokens)]
+
+    def prefill(self, token_ids: Sequence[int], pos0: int, vocab: int) -> np.ndarray:
+        t = len(token_ids)
+        arr = (ctypes.c_int * t)(*[int(x) for x in token_ids])
+        out = np.empty((vocab,), dtype=np.float32)
+        _check_rc(_lib.owl_gguf_prefill(
+            self._ptr, arr, t, int(pos0), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        ), "gguf_prefill")
+        return out
 
     def __del__(self) -> None:
         if getattr(self, "_ptr", None):

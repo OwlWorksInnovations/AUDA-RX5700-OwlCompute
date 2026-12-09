@@ -1,0 +1,32 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Fast Q8_0 -> FP16 dequantizer for GGUF prefill GEMM:
+// W [N, K] in Q8_0 (34 bytes = 17 uint16 per 32 elements) -> Out [N, K] in FP16 (uint = 2x fp16).
+// Grid: (cdiv(K / 32, 16), N, 1), local_size = (256, 1, 1): 16 threads per Q8_0 block (2 elems/thread).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W16 { uint16_t w16[]; };
+layout(std430, binding = 1) writeonly buffer Out2 { uint o2[]; };
+
+layout(push_constant) uniform Push {
+    int N;
+    int K;
+} pc;
+
+void main() {
+    const uint row = gl_WorkGroupID.y;
+    const uint nb = uint(pc.K) >> 5;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint b = gl_WorkGroupID.x * 16u + (tid >> 4);
+    const uint l = tid & 15u;
+    if (b >= nb || row >= uint(pc.N)) return;
+
+    const uint wb = (row * nb + b) * 17u;
+    const float d = unpackHalf2x16(uint(w16[wb])).x;
+    const int q16 = int(uint(w16[wb + 1u + l]));
+    const float q0 = float(bitfieldExtract(q16, 0, 8));
+    const float q1 = float(bitfieldExtract(q16, 8, 8));
+    o2[((row * nb + b) << 4) + l] = packHalf2x16(vec2(q0 * d, q1 * d));
+}

@@ -276,25 +276,31 @@ Tensor matmul_f16_kernel(const Tensor& a16, const Tensor& b16, std::int64_t M, s
                    (kind == "fp16p" && batch * ((M + 127) / 128) * ((N + 63) / 64) >= 24);
   const char* shader = big ? "matmul_f16p128" : (kind == "fp16p" ? "matmul_f16p" : "matmul_f16");
   const std::uint32_t tile = big ? 128u : 64u;
-  // Small-M aligned shapes just past a 128-row boundary (e.g. LM head M ~ 145)
-  // waste most of the second 128-row tile; use the 32x64 packed kernel instead.
-  const bool use32 = big && batch == 1 && !trans_a && (N % 64) == 0 && (K % 32) == 0 &&
-                     M > 128 && (M % 128) <= 48;
+  // Small-M/small-N aligned shapes: use 32x64 packed kernel (with Split-K when tiles < 36)
+  // instead of falling back to the slow 64x64 matmul_f16p or wasting 128-row tiles.
+  const bool small_tiles = !big && kind == "fp16p";
+  const bool use32 = (kind != "fp16") && batch == 1 && !trans_a && (N % 64) == 0 && (K % 32) == 0 &&
+                     ((big && M > 128 && (M % 128) <= 48) || small_tiles);
   if (use32) {
     const char* sh32 = trans_b ? "matmul_f16p32t" : "matmul_f16p32n";
     const std::int64_t tiles32 = ((M + 31) / 32) * (N / 64);
-    if (!requires_grad && tiles32 < 144 && K >= 8192) {
-      std::int64_t splits = std::min<std::int64_t>(32, (288 + tiles32 - 1) / tiles32);
+    const bool do_sk = !requires_grad && ((tiles32 < 144 && K >= 8192) || (tiles32 < 36 && K >= 512));
+    if (do_sk) {
+      const std::int64_t target_wg = (K >= 8192) ? 288 : 72;
+      const std::int64_t max_sp = (K >= 8192) ? 32 : 8;
+      std::int64_t splits = std::min<std::int64_t>(max_sp, (target_wg + tiles32 - 1) / tiles32);
       const std::int64_t ks = ((K + splits - 1) / splits + 31) / 32 * 32;
       splits = (K + ks - 1) / ks;
-      Tensor partial = make_tensor(a16.context_ptr(), {splits, M * N}, DType::Float32, false);
-      pc.ksplit = static_cast<int>(ks);
-      partial.context().dispatch(sh32,
-                                 {a16.buffer().get(), b16.buffer().get(), partial.buffer().get()},
-                                 &pc, sizeof(pc), static_cast<std::uint32_t>(N / 64),
-                                 ceildiv(static_cast<std::uint32_t>(M), 32u),
-                                 static_cast<std::uint32_t>(splits));
-      return reshape(sum_rows(partial), {M, N});
+      if (splits > 1) {
+        Tensor partial = make_tensor(a16.context_ptr(), {splits, M * N}, DType::Float32, false);
+        pc.ksplit = static_cast<int>(ks);
+        partial.context().dispatch(sh32,
+                                   {a16.buffer().get(), b16.buffer().get(), partial.buffer().get()},
+                                   &pc, sizeof(pc), static_cast<std::uint32_t>(N / 64),
+                                   ceildiv(static_cast<std::uint32_t>(M), 32u),
+                                   static_cast<std::uint32_t>(splits));
+        return reshape(sum_rows(partial), {M, N});
+      }
     }
     Tensor out = make_tensor(a16.context_ptr(), shape, DType::Float32, requires_grad);
     out.context().dispatch(sh32, {a16.buffer().get(), b16.buffer().get(), out.buffer().get()}, &pc,
@@ -1832,6 +1838,32 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
       return out;
     }
     Tensor y = matmul(a, w, false, true);
+    return bias ? bias_add(y, *bias) : y;
+  }
+  // Fast prefill path (M >= 16): dequantize quantized weights once into a pooled FP16
+  // buffer and run our ~9-10 TFLOP/s packed-FP16 GEMM (instead of re-reading weights M times).
+  if (M >= 16 && (ggml_type == 8 || ggml_type == 12 || ggml_type == 14)) {
+    const char* dq_shader = nullptr;
+    std::uint32_t gx = 0;
+    if (ggml_type == 8) {
+      if ((K % 32) != 0) fail("matmul_gguf Q8_0 requires K % 32 == 0");
+      dq_shader = "dequant_q8_0_f16";
+      gx = ceildiv(static_cast<std::uint32_t>(K / 32), 16u);
+    } else if (ggml_type == 12) {
+      if ((K % 256) != 0) fail("matmul_gguf Q4_K requires K % 256 == 0");
+      dq_shader = "dequant_q4k_f16";
+      gx = static_cast<std::uint32_t>(K / 256);
+    } else {
+      if ((K % 256) != 0) fail("matmul_gguf Q6_K requires K % 256 == 0");
+      dq_shader = "dequant_q6k_f16";
+      gx = static_cast<std::uint32_t>(K / 256);
+    }
+    Tensor w16 = make_tensor(a.context_ptr(), {N, K}, DType::Float16, false);
+    struct DqPush { int N, K; } dqp{static_cast<int>(N), static_cast<int>(K)};
+    w16.context().dispatch(dq_shader, {w.buffer().get(), w16.buffer().get()}, &dqp, sizeof(dqp),
+                           gx, static_cast<std::uint32_t>(N), 1u, 1u << 1);
+    Tensor a16 = fp16_operand(a, 1.0f);
+    Tensor y = matmul_f16_kernel(a16, w16, M, N, K, false, true, 1.0f, "fp16p", false);
     return bias ? bias_add(y, *bias) : y;
   }
   const char* shader = nullptr;

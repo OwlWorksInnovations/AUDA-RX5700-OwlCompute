@@ -167,6 +167,10 @@ OWL_API int owl_gguf_decode_greedy(OwlGGUFRunner* r, int token_id, int pos0);
 // Writes n_tokens generated token ids to out_ids[0..n_tokens-1]. Returns 0 on success, -1 on error.
 OWL_API int owl_gguf_decode_greedy_batch(OwlGGUFRunner* r, int first_token_id, int pos0,
                                          int n_tokens, int* out_ids);
+// Runs T-token GPU prefill starting at pos0 (GPU Q4_K embedding + packed-FP16 GEMMs).
+// Writes last-token logits[vocab] to out_logits. Returns 0 on success, -1 on error.
+OWL_API int owl_gguf_prefill(OwlGGUFRunner* r, const int* token_ids, int T, int pos0,
+                             float* out_logits);
 
 // Vision / CNN ops (NCHW, batch=1, fp32).
 OWL_API OwlTensor* owl_conv2d(OwlTensor* x, OwlTensor* w, OwlTensor* bias, int stride, int pad,

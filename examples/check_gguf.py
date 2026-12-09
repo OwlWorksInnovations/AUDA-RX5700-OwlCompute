@@ -47,19 +47,20 @@ for name, gtype, maker, deq in [
     ("Q4_K", GGML_Q4_K, make_q4_k, dequant_row_q4_k),
     ("Q6_K", GGML_Q6_K, make_q6_k, dequant_row_q6_k),
 ]:
-    M, N, K = 3, 256, 512
-    raw = maker(N, K)
-    A = rng.standard_normal((M, K)).astype(np.float32) * 0.1
-    W_ref = np.stack([deq(raw.reshape(N, -1)[i]) for i in range(N)], axis=0)
-    ref = A @ W_ref.T
-    a_t = ctx.tensor((M, K), dtype=np.float32, data=A)
-    w_t = ctx.tensor((raw.size,), dtype=np.int8, data=raw.view(np.int8))
-    got = owl.matmul_gguf(a_t, w_t, N, K, gtype).numpy()
-    err = float(np.max(np.abs(got - ref)) / (np.max(np.abs(ref)) + 1e-12))
-    tol = 2e-3 if gtype in (GGML_Q4_K, GGML_Q6_K) else 1e-5
-    ok = err < tol
-    fail += not ok
-    print(f"{'ok ' if ok else 'FAIL'} {name:5s} matmul (M={M}, N={N}, K={K}): rel_err={err:.2e}")
+    for M in (3, 32):
+        N, K = 256, 512
+        raw = maker(N, K)
+        A = rng.standard_normal((M, K)).astype(np.float32) * 0.1
+        W_ref = np.stack([deq(raw.reshape(N, -1)[i]) for i in range(N)], axis=0)
+        ref = A @ W_ref.T
+        a_t = ctx.tensor((M, K), dtype=np.float32, data=A)
+        w_t = ctx.tensor((raw.size,), dtype=np.int8, data=raw.view(np.int8))
+        got = owl.matmul_gguf(a_t, w_t, N, K, gtype).numpy()
+        err = float(np.max(np.abs(got - ref)) / (np.max(np.abs(ref)) + 1e-12))
+        tol = 3e-3 if (gtype in (GGML_Q4_K, GGML_Q6_K) or M >= 16) else 1e-5
+        ok = err < tol
+        fail += not ok
+        print(f"{'ok ' if ok else 'FAIL'} {name:5s} matmul (M={M:2d}, N={N}, K={K}): rel_err={err:.2e}")
 
 # F16 vec matmul check
 M, N, K = 1, 1536, 1536

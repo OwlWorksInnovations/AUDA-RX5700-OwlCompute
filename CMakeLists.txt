@@ -85,6 +85,7 @@ set(OWL_SHADERS
   matmul_q8
   matmul_q4k
   matmul_q4k_f16a
+  matmul_q4k_qkv_f16a
   matmul_q4k_sk
   matmul_q4k_swiglu
   matmul_q4k_swiglu_f16a
@@ -93,6 +94,9 @@ set(OWL_SHADERS
   matmul_q6k_wide
   matmul_q8_0
   matmul_f16_vec
+  dequant_q4k_f16
+  dequant_q6k_f16
+  dequant_q8_0_f16
   rope_pos
   rope_kv_write
   kv_cache_write
