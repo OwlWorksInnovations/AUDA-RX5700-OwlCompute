@@ -11,7 +11,7 @@ import ctypes
 import os
 import sys
 from pathlib import Path
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -837,7 +837,18 @@ _lib.owl_matmul_gguf.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int6
                                  ctypes.c_int64, ctypes.c_int, ctypes.c_void_p]
 _lib.owl_matmul_gguf.restype = ctypes.c_void_p
 _lib.owl_rope_pos.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                              ctypes.c_float, ctypes.c_int]
+                              ctypes.c_float, ctypes.c_int, ctypes.c_int]
+_lib.owl_conv1d_silu.argtypes = [ctypes.c_void_p] * 3
+_lib.owl_conv1d_silu.restype = ctypes.c_void_p
+_lib.owl_deltanet.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int, ctypes.c_int]
+_lib.owl_deltanet.restype = ctypes.c_void_p
+_lib.owl_qgate_split.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                 ctypes.POINTER(ctypes.c_void_p)]
+_lib.owl_qgate_split.restype = ctypes.c_void_p
+_lib.owl_gated_rmsnorm.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_float]
+_lib.owl_gated_rmsnorm.restype = ctypes.c_int
+_lib.owl_sigmoid_mul.argtypes = [ctypes.c_void_p] * 2
+_lib.owl_sigmoid_mul.restype = ctypes.c_int
 _lib.owl_rope_pos.restype = ctypes.c_int
 _lib.owl_kv_cache_write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                     ctypes.c_void_p, ctypes.c_int]
@@ -856,10 +867,47 @@ def matmul_gguf(a: Tensor, w: Tensor, N: int, K: int, ggml_type: int,
     return Tensor._from_ptr(ptr, a._ctx, (a.shape[0], int(N)), np.float32, False)
 
 
-def rope_pos_(x: Tensor, heads: int, head_dim: int, pos0: int, theta: float, mode: int = 0) -> None:
-    """In-place rotary embedding at explicit starting position pos0 (mode 0=NeoX, 1=interleaved)."""
+def rope_pos_(x: Tensor, heads: int, head_dim: int, pos0: int, theta: float, mode: int = 0,
+              rot_dim: int = 0) -> None:
+    """In-place rotary embedding at explicit starting position pos0 (mode 0=NeoX, 1=interleaved).
+
+    rot_dim > 0 rotates only the first rot_dim dims of each head (partial rotary)."""
     _check_rc(_lib.owl_rope_pos(x._ptr, int(heads), int(head_dim), int(pos0), float(theta),
-                                int(mode)), "rope_pos")
+                                int(mode), int(rot_dim)), "rope_pos")
+
+
+def conv1d_silu_(x: Tensor, w: Tensor, state: Tensor) -> Tensor:
+    """Causal depthwise conv (kernel 4) + SiLU over x [T, C]; state [3, C] is updated in place."""
+    ptr = _check_handle(_lib.owl_conv1d_silu(x._ptr, w._ptr, state._ptr), "conv1d_silu")
+    return Tensor._from_ptr(ptr, x._ctx, x.shape, np.float32, False)
+
+
+def deltanet_(qkv: Tensor, alpha: Tensor, beta: Tensor, a_param: Tensor, dt_bias: Tensor,
+              state: Tensor, nk: int, nv: int) -> Tensor:
+    """Gated delta-rule recurrence (head dim 128); state [nv, 128, 128] updated in place."""
+    ptr = _check_handle(_lib.owl_deltanet(qkv._ptr, alpha._ptr, beta._ptr, a_param._ptr,
+                                          dt_bias._ptr, state._ptr, int(nk), int(nv)), "deltanet")
+    return Tensor._from_ptr(ptr, qkv._ctx, (qkv.shape[0], int(nv) * 128), np.float32, False)
+
+
+def gated_rmsnorm_(x: Tensor, z: Tensor, w: Tensor, eps: float) -> None:
+    """In place: x = rmsnorm(x per 128-wide head) * w * silu(z)."""
+    _check_rc(_lib.owl_gated_rmsnorm(x._ptr, z._ptr, w._ptr, float(eps)), "gated_rmsnorm")
+
+
+def qgate_split(qg: Tensor, heads: int, head_dim: int) -> Tuple[Tensor, Tensor]:
+    """Split [T, heads, 2*head_dim] (query | gate per head) into q, gate [T, heads*head_dim]."""
+    g = ctypes.c_void_p()
+    ptr = _check_handle(_lib.owl_qgate_split(qg._ptr, int(heads), int(head_dim), ctypes.byref(g)),
+                        "qgate_split")
+    shape = (qg.shape[0], int(heads) * int(head_dim))
+    return (Tensor._from_ptr(ptr, qg._ctx, shape, np.float32, False),
+            Tensor._from_ptr(g.value, qg._ctx, shape, np.float32, False))
+
+
+def sigmoid_mul_(x: Tensor, g: Tensor) -> None:
+    """In place: x *= sigmoid(g)."""
+    _check_rc(_lib.owl_sigmoid_mul(x._ptr, g._ptr), "sigmoid_mul")
 
 
 def kv_cache_write_(k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, pos0: int) -> None:
@@ -992,4 +1040,81 @@ class GGUFRunner:
     def __del__(self) -> None:
         if getattr(self, "_ptr", None):
             _lib.owl_gguf_runner_destroy(self._ptr)
+            self._ptr = None
+
+
+_lib.owl_qwen35_runner_create.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                                          ctypes.POINTER(ctypes.c_float), ctypes.c_void_p,
+                                          ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                          ctypes.c_int]
+_lib.owl_qwen35_runner_create.restype = ctypes.c_void_p
+_lib.owl_qwen35_runner_destroy.argtypes = [ctypes.c_void_p]
+_lib.owl_qwen35_runner_destroy.restype = None
+_lib.owl_qwen35_runner_set_layer.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                             ctypes.POINTER(ctypes.c_void_p),
+                                             ctypes.POINTER(ctypes.c_int)]
+_lib.owl_qwen35_runner_set_layer.restype = ctypes.c_int
+_lib.owl_qwen35_reset_state.argtypes = [ctypes.c_void_p]
+_lib.owl_qwen35_reset_state.restype = ctypes.c_int
+_lib.owl_qwen35_decode_greedy_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                                ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+_lib.owl_qwen35_decode_greedy_batch.restype = ctypes.c_int
+_lib.owl_qwen35_decode_logits.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                          ctypes.POINTER(ctypes.c_float)]
+_lib.owl_qwen35_decode_logits.restype = ctypes.c_int
+_lib.owl_qwen35_prefill.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                    ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+_lib.owl_qwen35_prefill.restype = ctypes.c_int
+
+
+class Qwen35Runner:
+    """C++ decode/prefill engine for Qwen3.5 hybrid (Gated DeltaNet + gated attention) GGUFs."""
+
+    def __init__(self, ctx: Context, dims: Sequence[int], eps: float, theta: float,
+                 emb_w: Tensor, emb_type: int, final_norm: Tensor, lm_head_w: Tensor,
+                 lm_head_type: int):
+        self._ctx = ctx
+        self.vocab = int(dims[7])
+        d = (ctypes.c_int * 10)(*[int(x) for x in dims])
+        fp = (ctypes.c_float * 2)(float(eps), float(theta))
+        self._ptr = _check_handle(_lib.owl_qwen35_runner_create(
+            ctx._ptr, d, fp, emb_w._ptr, int(emb_type), final_norm._ptr, lm_head_w._ptr,
+            int(lm_head_type)), "qwen35_runner_create")
+
+    def set_layer(self, idx: int, is_attn: bool, tensors: Sequence[Optional[Tensor]],
+                  types: Sequence[int]) -> None:
+        arr = (ctypes.c_void_p * 17)(*([t._ptr if t is not None else None for t in tensors]
+                                       + [None] * (17 - len(tensors))))
+        tarr = (ctypes.c_int * 8)(*([int(x) for x in types] + [0] * (8 - len(types))))
+        _check_rc(_lib.owl_qwen35_runner_set_layer(self._ptr, int(idx), int(bool(is_attn)), arr,
+                                                   tarr), "qwen35_runner_set_layer")
+
+    def reset_state(self) -> None:
+        _check_rc(_lib.owl_qwen35_reset_state(self._ptr), "qwen35_reset_state")
+
+    def decode_greedy_batch(self, first_token_id: int, pos0: int, n_tokens: int) -> list[int]:
+        out = (ctypes.c_int * n_tokens)()
+        _check_rc(_lib.owl_qwen35_decode_greedy_batch(self._ptr, int(first_token_id), int(pos0),
+                                                      int(n_tokens), out), "qwen35_decode")
+        return [int(out[i]) for i in range(n_tokens)]
+
+    def decode_logits(self, token_id: int, pos0: int) -> np.ndarray:
+        out = np.empty((self.vocab,), dtype=np.float32)
+        _check_rc(_lib.owl_qwen35_decode_logits(
+            self._ptr, int(token_id), int(pos0), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))),
+            "qwen35_decode_logits")
+        return out
+
+    def prefill(self, token_ids: Sequence[int], pos0: int) -> np.ndarray:
+        t = len(token_ids)
+        arr = (ctypes.c_int * t)(*[int(x) for x in token_ids])
+        out = np.empty((self.vocab,), dtype=np.float32)
+        _check_rc(_lib.owl_qwen35_prefill(self._ptr, arr, t, int(pos0),
+                                          out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))),
+                  "qwen35_prefill")
+        return out
+
+    def __del__(self) -> None:
+        if getattr(self, "_ptr", None):
+            _lib.owl_qwen35_runner_destroy(self._ptr)
             self._ptr = None

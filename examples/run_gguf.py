@@ -90,7 +90,9 @@ def format_chat_prompt(model: GGUFModel, tok: SimpleGGUFTokenizer, prompt: str,
     im_start = tok.tok_to_id.get("<|im_start|>")
     im_end = tok.tok_to_id.get("<|im_end|>")
     if im_start is not None and im_end is not None:
-        user_text = prompt + (" /no_think" if (no_think and model.arch.startswith("qwen3")) else "")
+        # Qwen3 has a "/no_think" soft switch; Qwen3.5 (arch qwen35) relies on the empty think block.
+        soft_switch = no_think and model.arch in ("qwen3", "qwen3moe")
+        user_text = prompt + (" /no_think" if soft_switch else "")
         ids = [im_start] + tok.encode(f"user\n{user_text}") + [im_end] + tok.encode("\n")
         ids += [im_start] + tok.encode("assistant\n")
         if no_think and model.arch.startswith("qwen3"):
@@ -129,8 +131,16 @@ def main():
 
     def run_one(prompt_text: str):
         if hf_tok is not None:
-            prompt_ids = hf_tok.encode(prompt_text)
+            if a.raw or not getattr(hf_tok, "chat_template", None):
+                prompt_ids = hf_tok.encode(prompt_text)
+            else:
+                prompt_ids = hf_tok.apply_chat_template(
+                    [{"role": "user", "content": prompt_text}], add_generation_prompt=True,
+                    tokenize=True, return_dict=False, enable_thinking=a.think)
             stop_ids = [hf_tok.eos_token_id] if hf_tok.eos_token_id is not None else [model.eos_id]
+            im_end = hf_tok.convert_tokens_to_ids("<|im_end|>")
+            if isinstance(im_end, int) and im_end >= 0 and im_end not in stop_ids:
+                stop_ids.append(im_end)
             def emit(tid):
                 sys.stdout.write(hf_tok.decode([tid]))
                 sys.stdout.flush()

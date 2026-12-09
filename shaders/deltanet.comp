@@ -1,0 +1,116 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+#ifndef FUSED_AB
+#define FUSED_AB 0
+#endif
+
+// Gated delta rule recurrence (Qwen3.5 / Qwen3-Next linear attention), head dims fixed at 128.
+//   QKV  [T, 2*nk*128 + nv*128]  conv+SiLU output (q | k | v)
+//   Alpha, Beta [T, nv]          raw projections; g = A * softplus(alpha + dt), beta = sigmoid(Beta)
+//   State [nv, 128(v), 128(k)]   fp32, persistent across calls (transposed vs HF for coalescing)
+//   Out  [T, nv*128]             core attention output (before gated RMSNorm)
+// Per token: S *= exp(g); delta = (v - S k) * beta; S += delta k^T; o = S q, with q,k L2-normalised
+// and q scaled by 1/sqrt(128). Columns of S (one per v) are independent, so the grid is
+// (nv, 128 / 32): 256 threads = 32 v-columns x 8 lanes, each lane owning 16 k-entries.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QKV { float qkv[]; };
+#if FUSED_AB
+// Decode variant: alpha/beta = XN [T, Hd] . WAB[h] / WAB[nv + h] computed in-kernel
+// (WAB = [2*nv, Hd] fp32, alpha rows then beta rows) -> two fewer tiny matmul dispatches.
+layout(std430, binding = 1) readonly buffer XN4 { vec4 xn4[]; };
+layout(std430, binding = 2) readonly buffer WAB4 { vec4 wab4[]; };
+#else
+layout(std430, binding = 1) readonly buffer Alpha { float alpha[]; };
+layout(std430, binding = 2) readonly buffer Beta { float betap[]; };
+#endif
+layout(std430, binding = 3) readonly buffer Ap { float A[]; };
+layout(std430, binding = 4) readonly buffer Dt { float dt[]; };
+layout(std430, binding = 5) buffer State { vec4 st[]; };
+layout(std430, binding = 6) writeonly buffer Out { float o[]; };
+
+layout(push_constant) uniform Push {
+    int T;
+    int nk;
+    int nv;
+    int Hd;  // FUSED_AB only: model hidden size
+} pc;
+
+shared float sq[128];
+shared float sk[128];
+shared float sred[8];
+#if FUSED_AB
+shared float sa[8];
+shared float sb[8];
+#endif
+
+void main() {
+    const int h = int(gl_WorkGroupID.x);
+    const int tid = int(gl_LocalInvocationID.x);
+    const int col = int(gl_WorkGroupID.y) * 32 + (tid >> 3);  // v index within head
+    const int part = tid & 7;                                 // k range part*16 .. +16
+    const int kh = h / (pc.nv / pc.nk);
+    const int width = (2 * pc.nk + pc.nv) * 128;
+    const int qoff = kh * 128, koff = pc.nk * 128 + kh * 128, voff = 2 * pc.nk * 128 + h * 128;
+
+    const int sbase = ((h * 128 + col) * 128 + part * 16) >> 2;
+    vec4 s0 = st[sbase], s1 = st[sbase + 1], s2 = st[sbase + 2], s3 = st[sbase + 3];
+    const float Ah = A[h], dth = dt[h];
+
+    for (int t = 0; t < pc.T; ++t) {
+        const int row = t * width;
+        const float val = (tid < 128) ? qkv[row + qoff + tid] : qkv[row + koff + tid - 128];
+        const float ss = subgroupClusteredAdd(val * val, 32);  // valid for wave32 and wave64
+        if ((tid & 31) == 0) sred[tid >> 5] = ss;
+#if FUSED_AB
+        {
+            const int hd4 = pc.Hd >> 2;
+            float pa = 0.0, pb = 0.0;
+            for (int i = tid; i < hd4; i += 256) {
+                const vec4 xv = xn4[t * hd4 + i];
+                pa += dot(xv, wab4[h * hd4 + i]);
+                pb += dot(xv, wab4[(pc.nv + h) * hd4 + i]);
+            }
+            pa = subgroupClusteredAdd(pa, 32);
+            pb = subgroupClusteredAdd(pb, 32);
+            if ((tid & 31) == 0) { sa[tid >> 5] = pa; sb[tid >> 5] = pb; }
+        }
+#endif
+        barrier();
+        const float nq = sred[0] + sred[1] + sred[2] + sred[3];
+        const float nk = sred[4] + sred[5] + sred[6] + sred[7];
+        if (tid < 128) sq[tid] = val * inversesqrt(nq + 1e-6) * 0.08838834764831845;
+        else           sk[tid - 128] = val * inversesqrt(nk + 1e-6);
+        barrier();
+
+        const int kb = part * 16;
+        const vec4 k0 = vec4(sk[kb], sk[kb + 1], sk[kb + 2], sk[kb + 3]);
+        const vec4 k1 = vec4(sk[kb + 4], sk[kb + 5], sk[kb + 6], sk[kb + 7]);
+        const vec4 k2 = vec4(sk[kb + 8], sk[kb + 9], sk[kb + 10], sk[kb + 11]);
+        const vec4 k3 = vec4(sk[kb + 12], sk[kb + 13], sk[kb + 14], sk[kb + 15]);
+#if FUSED_AB
+        const float a = (sa[0] + sa[1] + sa[2] + sa[3] + sa[4] + sa[5] + sa[6] + sa[7]) + dth;
+        const float braw = sb[0] + sb[1] + sb[2] + sb[3] + sb[4] + sb[5] + sb[6] + sb[7];
+#else
+        const float a = alpha[t * pc.nv + h] + dth;
+        const float braw = betap[t * pc.nv + h];
+#endif
+        const float sp = (a > 20.0) ? a : log(1.0 + exp(a));
+        const float decay = exp(Ah * sp);
+        const float beta = 1.0 / (1.0 + exp(-braw));
+
+        s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+        const float mem = subgroupClusteredAdd(dot(s0, k0) + dot(s1, k1) + dot(s2, k2) + dot(s3, k3), 8);
+        const float delta = (qkv[row + voff + col] - mem) * beta;
+        s0 += k0 * delta; s1 += k1 * delta; s2 += k2 * delta; s3 += k3 * delta;
+
+        const vec4 q0 = vec4(sq[kb], sq[kb + 1], sq[kb + 2], sq[kb + 3]);
+        const vec4 q1 = vec4(sq[kb + 4], sq[kb + 5], sq[kb + 6], sq[kb + 7]);
+        const vec4 q2 = vec4(sq[kb + 8], sq[kb + 9], sq[kb + 10], sq[kb + 11]);
+        const vec4 q3 = vec4(sq[kb + 12], sq[kb + 13], sq[kb + 14], sq[kb + 15]);
+        const float out_v = subgroupClusteredAdd(dot(s0, q0) + dot(s1, q1) + dot(s2, q2) + dot(s3, q3), 8);
+        if (part == 0) o[t * pc.nv * 128 + h * 128 + col] = out_v;
+        barrier();  // sq/sk/sred are overwritten next iteration
+    }
+    st[sbase] = s0; st[sbase + 1] = s1; st[sbase + 2] = s2; st[sbase + 3] = s3;
+}

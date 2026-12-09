@@ -1,0 +1,128 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Q5_K matvec/small-M matmul: A [M, K] fp32, W [N, K] Q5_K (176 B / 256 elements) -> C [M, N].
+// Same layout as matmul_q4k: 1 output column per wave, 16 lanes per super-block, 2 super-blocks
+// in flight per wave. Lane l16 = ch*4 + qi owns bytes qi*8..+7 of 32-byte chunk ch (16 elements:
+// 8 low-nibble at ch*64 + qi*8.., 8 high-nibble at ch*64 + 32 + qi*8..). 5-bit values are built
+// as packed fp16 pairs with (q | 0x6400) - 1024 (exact for q < 1024).
+// Grid: (cdiv(N, 4), M, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+#ifndef F16A
+#define F16A 0
+#endif
+#if F16A
+// Pre-swizzled fp16 activations from add_rmsnorm: uvec2(pack(a0, a2), pack(a1, a3)) per 4 elements.
+layout(std430, binding = 0) readonly buffer A2 { uvec2 a2[]; };
+#else
+layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
+#endif
+layout(std430, binding = 1) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 1) readonly buffer W2 { uvec2 w2[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int has_bias;
+} pc;
+
+f16vec2 q5pair(uint q, uint h) {
+    return unpackFloat2x16((q & 0x000F000Fu) | ((h & 0x00010001u) << 4) | 0x64006400u) +
+           f16vec2(float16_t(-1024.0));
+}
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int col = int(gl_WorkGroupID.x) * 4 + int(gl_LocalInvocationID.y);
+    const int row = int(gl_WorkGroupID.y);
+    if (col >= pc.N || row >= pc.M) return;
+
+    const int nb = pc.K >> 8;
+    const int sb_lane = lane >> 4;
+    const int l16 = lane & 15;
+    const int ch = l16 >> 2;
+    const int qi = l16 & 3;
+    const int a_row4 = (row * pc.K) >> 2;
+    const int w_row = col * nb * 11;
+    const uint sh16 = uint((ch & 1) * 16);
+    const uint hsh = uint(2 * ch);
+
+    float acc = 0.0;
+    for (int b = sb_lane; b < nb; b += 2) {
+        const int wb4 = w_row + b * 11;
+        const uvec4 hdr = w4[wb4];
+        const uvec2 qh2 = w2[wb4 * 2 + 2 + qi] >> hsh;           // qh bytes qi*8..+7
+        const uvec2 q2 = w2[wb4 * 2 + 6 + ch * 4 + qi];          // qs bytes ch*32 + qi*8..+7
+        const int k4 = a_row4 + (b << 6) + ch * 16 + qi * 2;
+#if F16A
+        const uvec2 rl0 = a2[k4 + 0], rl1 = a2[k4 + 1], rh0 = a2[k4 + 8], rh1 = a2[k4 + 9];
+        const f16vec2 l0e = unpackFloat2x16(rl0.x), l0o = unpackFloat2x16(rl0.y);
+        const f16vec2 l1e = unpackFloat2x16(rl1.x), l1o = unpackFloat2x16(rl1.y);
+        const f16vec2 h0e = unpackFloat2x16(rh0.x), h0o = unpackFloat2x16(rh0.y);
+        const f16vec2 h1e = unpackFloat2x16(rh1.x), h1o = unpackFloat2x16(rh1.y);
+#else
+        const vec4 alo0 = a4[k4 + 0];
+        const vec4 alo1 = a4[k4 + 1];
+        const vec4 ahi0 = a4[k4 + 8];
+        const vec4 ahi1 = a4[k4 + 9];
+        const f16vec2 l0e = f16vec2(alo0.x, alo0.z), l0o = f16vec2(alo0.y, alo0.w);
+        const f16vec2 l1e = f16vec2(alo1.x, alo1.z), l1o = f16vec2(alo1.y, alo1.w);
+        const f16vec2 h0e = f16vec2(ahi0.x, ahi0.z), h0o = f16vec2(ahi0.y, ahi0.w);
+        const f16vec2 h1e = f16vec2(ahi1.x, ahi1.z), h1o = f16vec2(ahi1.y, ahi1.w);
+#endif
+
+        const vec2 dm = unpackHalf2x16(hdr.x);
+        const uint y16 = (hdr.y >> sh16) & 0xFFFFu;
+        const uint z16 = (hdr.z >> sh16) & 0xFFFFu;
+        uint sc0, sc1, m0, m1;
+        if (ch < 2) {
+            sc0 = y16 & 63u;
+            sc1 = (y16 >> 8) & 63u;
+            m0  = z16 & 63u;
+            m1  = (z16 >> 8) & 63u;
+        } else {
+            const uint w16 = (hdr.w >> sh16) & 0xFFFFu;
+            sc0 = (w16 & 15u) | ((y16 >> 2) & 48u);
+            sc1 = ((w16 >> 8) & 15u) | ((y16 >> 10) & 48u);
+            m0  = ((w16 >> 4) & 15u) | ((z16 >> 2) & 48u);
+            m1  = (w16 >> 12) | ((z16 >> 10) & 48u);
+        }
+
+        f16vec2 dlo = f16vec2(float16_t(0.0));
+        f16vec2 dhi = f16vec2(float16_t(0.0));
+        uint u = q2.x, h = qh2.x;
+        dlo = fma(l0e, q5pair(u, h), dlo);
+        dlo = fma(l0o, q5pair(u >> 8, h >> 8), dlo);
+        dhi = fma(h0e, q5pair(u >> 4, h >> 1), dhi);
+        dhi = fma(h0o, q5pair(u >> 12, h >> 9), dhi);
+        u = q2.y; h = qh2.y;
+        dlo = fma(l1e, q5pair(u, h), dlo);
+        dlo = fma(l1o, q5pair(u >> 8, h >> 8), dlo);
+        dhi = fma(h1e, q5pair(u >> 4, h >> 1), dhi);
+        dhi = fma(h1o, q5pair(u >> 12, h >> 9), dhi);
+
+#if F16A
+        const f16vec2 sl2 = (l0e + l0o) + (l1e + l1o), sh2 = (h0e + h0o) + (h1e + h1o);
+        const float sum_lo = float(sl2.x) + float(sl2.y);
+        const float sum_hi = float(sh2.x) + float(sh2.y);
+#else
+        const vec4 slo = alo0 + alo1;
+        const vec4 shi = ahi0 + ahi1;
+        const float sum_lo = (slo.x + slo.y) + (slo.z + slo.w);
+        const float sum_hi = (shi.x + shi.y) + (shi.z + shi.w);
+#endif
+        acc += fma(dm.x * float(sc0), float(dlo.x) + float(dlo.y), fma(-dm.y * float(m0), sum_lo,
+               fma(dm.x * float(sc1), float(dhi.x) + float(dhi.y), -dm.y * float(m1) * sum_hi)));
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);  // wave32 or wave64
+    if (lane == 0) {
+        if (pc.has_bias != 0) acc += bias[col];
+        c[row * pc.N + col] = acc;
+    }
+}

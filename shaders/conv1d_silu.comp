@@ -1,0 +1,30 @@
+#version 450
+
+// Causal depthwise conv1d (kernel 4) + SiLU with persistent state, for Gated DeltaNet.
+// X [T, C] fp32, W [C, 4] fp32, State [3, C] fp32 (last 3 inputs, oldest first) -> Out [T, C].
+// One thread per channel walks the sequence; State is updated in place.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { vec4 w[]; };
+layout(std430, binding = 2) buffer State { float st[]; };
+layout(std430, binding = 3) writeonly buffer Out { float o[]; };
+
+layout(push_constant) uniform Push {
+    int T;
+    int C;
+} pc;
+
+void main() {
+    const int c = int(gl_GlobalInvocationID.x);
+    if (c >= pc.C) return;
+    const vec4 k = w[c];
+    float s0 = st[c], s1 = st[pc.C + c], s2 = st[2 * pc.C + c];
+    for (int t = 0; t < pc.T; ++t) {
+        const float xt = x[t * pc.C + c];
+        const float y = k.x * s0 + k.y * s1 + k.z * s2 + k.w * xt;
+        o[t * pc.C + c] = y / (1.0 + exp(-y));
+        s0 = s1; s1 = s2; s2 = xt;
+    }
+    st[c] = s0; st[pc.C + c] = s1; st[2 * pc.C + c] = s2;
+}

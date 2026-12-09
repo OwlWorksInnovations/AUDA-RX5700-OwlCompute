@@ -1,13 +1,14 @@
 #version 450
 
-// Fast Q4_K -> FP16 dequantizer for GGUF prefill GEMM:
-// W [N, K] in Q4_K (144 bytes per 256 elements) -> Out [N, K] in FP16 (packed as uint = 2x fp16).
-// Grid: (K / 256, N, 1), local_size = (64, 1, 1): 1 workgroup = 1 super-block (256 elements).
-// Each thread produces 4 elements (2 low-nibble + 2 high-nibble) -> 100% coalesced 4B writes!
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// Fast 1-wave/SB Q4_K -> FP16 dequantizer for GGUF prefill GEMM:
+// W [N, K] in Q4_K (144 bytes per 256 elements) -> Out [N, K] in FP16 (uvec2 = 4x fp16 = 8B coalesced).
+// Grid: (K / 256, N, 1), local_size = (32, 1, 1): 1 wave = 1 super-block (256 elements).
+// Each thread reads 1 uint (4B = 4 lo + 4 hi nibbles) and writes 2 uvec2 (16B total).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
-layout(std430, binding = 1) writeonly buffer Out2 { uint o2[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint w1[]; };
+layout(std430, binding = 1) writeonly buffer Out4 { uvec2 o4[]; };
 
 layout(push_constant) uniform Push {
     int N;
@@ -20,9 +21,9 @@ void main() {
     const uint nb = uint(pc.K) >> 8;
     if (b >= nb || row >= uint(pc.N)) return;
 
-    const uint tid = gl_LocalInvocationID.x;  // 0..63
-    const uint ch = tid >> 4;                 // 0..3 (64-element chunk)
-    const uint j2 = tid & 15u;                // 0..15 (2-byte pair -> 2 lo + 2 hi elements)
+    const uint tid = gl_LocalInvocationID.x;  // 0..31
+    const uint ch = tid >> 3;                 // 0..3 (64-element chunk)
+    const uint j4 = tid & 7u;                 // 0..7 (4-byte word -> 4 lo + 4 hi elements)
 
     const uint wb4 = (row * nb + b) * 9u;
     const uvec4 hdr = w4[wb4];
@@ -41,18 +42,17 @@ void main() {
     const float d0 = dm.x * float(sc0), min0 = -dm.y * float(m0);
     const float d1 = dm.x * float(sc1), min1 = -dm.y * float(m1);
 
-    // Load 2 bytes of qs for (ch, j2*2 .. j2*2+1)
-    const uint byte_off = ch * 32u + j2 * 2u;
-    const uvec4 qv = w4[wb4 + 1u + (byte_off >> 4)];
-    const uint word = qv[(byte_off >> 2) & 3u];
-    const uint q16 = (word >> ((byte_off & 2u) * 8u)) & 0xFFFFu;
-    const uint b0 = q16 & 0xFFu;
-    const uint b1 = q16 >> 8;
+    const uint u = w1[wb4 * 4u + 4u + ch * 8u + j4];
+    const uint b0 = u & 0xFFu, b1 = (u >> 8) & 0xFFu, b2 = (u >> 16) & 0xFFu, b3 = u >> 24;
 
-    const vec2 vlo = vec2(fma(d0, float(b0 & 0xFu), min0), fma(d0, float(b1 & 0xFu), min0));
-    const vec2 vhi = vec2(fma(d1, float(b0 >> 4), min1),   fma(d1, float(b1 >> 4), min1));
+    const uvec2 vlo = uvec2(
+        packHalf2x16(vec2(fma(d0, float(b0 & 0xFu), min0), fma(d0, float(b1 & 0xFu), min0))),
+        packHalf2x16(vec2(fma(d0, float(b2 & 0xFu), min0), fma(d0, float(b3 & 0xFu), min0))));
+    const uvec2 vhi = uvec2(
+        packHalf2x16(vec2(fma(d1, float(b0 >> 4), min1), fma(d1, float(b1 >> 4), min1))),
+        packHalf2x16(vec2(fma(d1, float(b2 >> 4), min1), fma(d1, float(b3 >> 4), min1))));
 
-    const uint out_base = ((row * nb + b) << 7) + ch * 32u;
-    o2[out_base + j2]       = packHalf2x16(vlo);
-    o2[out_base + 16u + j2] = packHalf2x16(vhi);
+    const uint out_base = ((row * nb + b) << 6) + ch * 16u;
+    o4[out_base + j4]      = vlo;
+    o4[out_base + 8u + j4] = vhi;
 }

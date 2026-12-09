@@ -1,0 +1,25 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// In-place gated RMSNorm (Qwen3.5 DeltaNet output): x = rmsnorm(x) * w * silu(z), per 128-wide head.
+// X, Z [T, H * 128] fp32, W [128]. Grid: (H, T, 1), one wave per (head, token).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer X4 { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer Z4 { vec4 z4[]; };
+layout(std430, binding = 2) readonly buffer W4 { vec4 w4[]; };
+
+layout(push_constant) uniform Push {
+    int T;
+    int H;
+    float eps;
+} pc;
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int i = (int(gl_WorkGroupID.y) * pc.H + int(gl_WorkGroupID.x)) * 32 + lane;
+    const vec4 v = x4[i];
+    const float r = inversesqrt(subgroupClusteredAdd(dot(v, v), 32) / 128.0 + pc.eps);
+    const vec4 z = z4[i];
+    x4[i] = v * r * w4[lane] * (z / (1.0 + exp(-z)));
+}

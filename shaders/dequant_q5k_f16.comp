@@ -1,0 +1,52 @@
+#version 450
+
+// Q5_K -> FP16 dequantizer for the prefill GEMM path.
+// W [N, K] Q5_K (176 B / 256 elements) -> Out [N, K] fp16. Grid: (K / 256, N, 1), 1 wave per super-block.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 0) readonly buffer W1 { uint w1[]; };
+layout(std430, binding = 1) writeonly buffer Out4 { uvec2 o4[]; };
+
+layout(push_constant) uniform Push {
+    int N;
+    int K;
+} pc;
+
+void main() {
+    const uint b = gl_WorkGroupID.x;
+    const uint row = gl_WorkGroupID.y;
+    const uint nb = uint(pc.K) >> 8;
+    if (b >= nb || row >= uint(pc.N)) return;
+
+    const uint lane = gl_LocalInvocationID.x;
+    const uint ch = lane >> 3;
+    const uint j = lane & 7u;
+    const uint wb4 = (row * nb + b) * 11u;
+    const uvec4 hdr = w4[wb4];
+    const vec2 dm = unpackHalf2x16(hdr.x);
+    const uint sh16 = (ch & 1u) * 16u;
+    const uint y16 = (hdr.y >> sh16) & 0xFFFFu;
+    const uint z16 = (hdr.z >> sh16) & 0xFFFFu;
+    const uint w16 = (hdr.w >> sh16) & 0xFFFFu;
+    const bool lo_ch = ch < 2u;
+    const uint sc0 = lo_ch ? (y16 & 63u) : ((w16 & 15u) | ((y16 >> 2) & 48u));
+    const uint sc1 = lo_ch ? ((y16 >> 8) & 63u) : (((w16 >> 8) & 15u) | ((y16 >> 10) & 48u));
+    const uint m0  = lo_ch ? (z16 & 63u) : (((w16 >> 4) & 15u) | ((z16 >> 2) & 48u));
+    const uint m1  = lo_ch ? ((z16 >> 8) & 63u) : ((w16 >> 12) | ((z16 >> 10) & 48u));
+    const float d0 = dm.x * float(sc0), mn0 = -dm.y * float(m0);
+    const float d1 = dm.x * float(sc1), mn1 = -dm.y * float(m1);
+
+    const uint qh = w1[wb4 * 4u + 4u + j] >> (2u * ch);
+    const uint qs = w1[wb4 * 4u + 12u + ch * 8u + j];
+    float lo[4], hi[4];
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint q = (qs >> (8u * i)) & 0xFFu;
+        const uint h = (qh >> (8u * i)) & 3u;
+        lo[i] = fma(d0, float((q & 0xFu) | ((h & 1u) << 4)), mn0);
+        hi[i] = fma(d1, float((q >> 4) | ((h >> 1) << 4)), mn1);
+    }
+    const uint out_base = ((row * nb + b) << 6) + ch * 16u;
+    o4[out_base + j] = uvec2(packHalf2x16(vec2(lo[0], lo[1])), packHalf2x16(vec2(lo[2], lo[3])));
+    o4[out_base + 8u + j] = uvec2(packHalf2x16(vec2(hi[0], hi[1])), packHalf2x16(vec2(hi[2], hi[3])));
+}

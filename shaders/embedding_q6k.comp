@@ -1,0 +1,41 @@
+#version 450
+
+// GPU embedding lookup for Q6_K token_embd.weight [vocab, H] (210 B / 256 elements, 2-byte aligned).
+// Same token-source protocol as embedding_q4k: tok_slot == -2 -> row r uses tok_buf[r] (prefill);
+// tok_slot >= 0 -> tok_buf[tok_slot] (GPU-chained decode); else pc.token_id.
+// Grid: (H / 256, rows, 1), one thread per element.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) writeonly buffer Out { float o[]; };
+layout(std430, binding = 2) readonly buffer TokBuf { int tok_buf[]; };
+
+layout(push_constant) uniform Push {
+    int token_id;
+    int H;
+    int tok_slot;
+} pc;
+
+uint byte_at(uint addr) { return (w[addr >> 2] >> ((addr & 3u) * 8u)) & 0xFFu; }
+
+void main() {
+    const uint b = gl_WorkGroupID.x;
+    const uint r = gl_WorkGroupID.y;
+    const uint l = gl_LocalInvocationID.x;
+    const uint nb = uint(pc.H) >> 8;
+    if (b >= nb) return;
+    const int tok = (pc.tok_slot == -2) ? tok_buf[r]
+                  : ((pc.tok_slot >= 0) ? tok_buf[pc.tok_slot] : pc.token_id);
+    const uint base = (uint(tok) * nb + b) * 210u;
+
+    const uint h = l >> 7;            // 128-element half
+    const uint quarter = (l >> 5) & 3u;
+    const uint li = l & 31u;
+    const uint ql = byte_at(base + h * 64u + ((quarter & 1u) != 0u ? 32u : 0u) + li);
+    const uint qh = byte_at(base + 128u + h * 32u + li);
+    const uint lo4 = (quarter < 2u) ? (ql & 0xFu) : (ql >> 4);
+    const int q = int(lo4 | (((qh >> (2u * quarter)) & 3u) << 4)) - 32;
+    const int sc = int(byte_at(base + 192u + h * 8u + (li >> 4) + 2u * quarter) << 24) >> 24;
+    const float d = unpackHalf2x16(byte_at(base + 208u) | (byte_at(base + 209u) << 8)).x;
+    o[r * uint(pc.H) + b * 256u + l] = d * float(sc) * float(q);
+}

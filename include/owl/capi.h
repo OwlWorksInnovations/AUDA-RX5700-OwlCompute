@@ -141,7 +141,15 @@ OWL_API int owl_sum_squares(OwlTensor** ts, int n, float* out);
 // GGUF quantized matmul & KV-cache ops.
 OWL_API OwlTensor* owl_matmul_gguf(OwlTensor* a, OwlTensor* w, int64_t N, int64_t K, int ggml_type,
                                    OwlTensor* bias);
-OWL_API int owl_rope_pos(OwlTensor* x, int heads, int head_dim, int pos0, float theta, int mode);
+OWL_API int owl_rope_pos(OwlTensor* x, int heads, int head_dim, int pos0, float theta, int mode,
+                         int rot_dim);
+OWL_API OwlTensor* owl_conv1d_silu(OwlTensor* x, OwlTensor* w, OwlTensor* state);
+OWL_API OwlTensor* owl_deltanet(OwlTensor* qkv, OwlTensor* alpha, OwlTensor* beta,
+                                OwlTensor* a_param, OwlTensor* dt_bias, OwlTensor* state, int nk,
+                                int nv);
+OWL_API OwlTensor* owl_qgate_split(OwlTensor* qg, int heads, int head_dim, OwlTensor** gate_out);
+OWL_API int owl_gated_rmsnorm(OwlTensor* x, OwlTensor* z, OwlTensor* w, float eps);
+OWL_API int owl_sigmoid_mul(OwlTensor* x, OwlTensor* g);
 OWL_API int owl_kv_cache_write(OwlTensor* k, OwlTensor* v, OwlTensor* k_cache, OwlTensor* v_cache,
                                int pos0);
 OWL_API OwlTensor* owl_attn_kv(OwlTensor* q, OwlTensor* k_cache, OwlTensor* v_cache, int heads,
@@ -178,6 +186,22 @@ OWL_API OwlTensor* owl_conv2d(OwlTensor* x, OwlTensor* w, OwlTensor* bias, int s
 OWL_API OwlTensor* owl_maxpool2d(OwlTensor* x, int k, int stride, int pad);
 OWL_API OwlTensor* owl_upsample2d(OwlTensor* x, int scale);
 OWL_API OwlTensor* owl_concat_ch(OwlTensor* a, OwlTensor* b);
+
+// Qwen3.5 hybrid runner. dims = {n_layers, hidden, ffn, heads, kv_heads, head_dim, rot_dim, vocab,
+// nk, nv}; fparams = {eps, rope_theta}.
+typedef struct OwlQwen35Runner OwlQwen35Runner;
+OWL_API OwlQwen35Runner* owl_qwen35_runner_create(OwlContext* ctx, const int* dims, const float* fparams,
+                                                  OwlTensor* emb_w, int emb_type, OwlTensor* final_norm,
+                                                  OwlTensor* lm_head_w, int lm_head_type);
+OWL_API void owl_qwen35_runner_destroy(OwlQwen35Runner* r);
+OWL_API int owl_qwen35_runner_set_layer(OwlQwen35Runner* r, int idx, int is_attn,
+                                        OwlTensor* const* tensors, const int* types);
+OWL_API int owl_qwen35_reset_state(OwlQwen35Runner* r);
+OWL_API int owl_qwen35_decode_greedy_batch(OwlQwen35Runner* r, int first_token_id, int pos0,
+                                           int n_tokens, int* out_ids);
+OWL_API int owl_qwen35_decode_logits(OwlQwen35Runner* r, int token_id, int pos0, float* out_logits);
+OWL_API int owl_qwen35_prefill(OwlQwen35Runner* r, const int* token_ids, int T, int pos0,
+                               float* out_logits);
 
 #ifdef __cplusplus
 }

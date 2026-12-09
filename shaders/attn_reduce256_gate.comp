@@ -1,0 +1,38 @@
+#version 450
+
+// Reduce split-KV partials (head_dim 256) and apply the Qwen3.5 output gate:
+// Out[h*256 + d] = (sum_s w_s O_s / sum_s w_s l_s) * sigmoid(Gate[h*256 + d]).
+// Grid: (1, H, 1), local_size 32; lane owns vec4 slots lane and lane + 32.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PartO4 { vec4 po4[]; };
+layout(std430, binding = 1) readonly buffer PartML { vec2 pml[]; };
+layout(std430, binding = 2) readonly buffer Gate4 { vec4 g4[]; };
+layout(std430, binding = 3) writeonly buffer O4 { vec4 o4[]; };
+
+layout(push_constant) uniform Push {
+    int H;
+    int S;
+} pc;
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int h = int(gl_WorkGroupID.y);
+    float m_all = -1e30;
+    for (int s = 0; s < pc.S; ++s) m_all = max(m_all, pml[s * pc.H + h].x);
+    float l_all = 0.0;
+    vec4 oa = vec4(0.0), ob = vec4(0.0);
+    for (int s = 0; s < pc.S; ++s) {
+        const int idx = s * pc.H + h;
+        const vec2 ml = pml[idx];
+        const float w = exp2(ml.x - m_all);  // empty splits have m = -1e30 -> w = 0
+        l_all += ml.y * w;
+        oa += po4[idx * 64 + lane] * w;
+        ob += po4[idx * 64 + 32 + lane] * w;
+    }
+    const float inv = 1.0 / l_all;
+    const int d = h * 64 + lane;
+    const vec4 ga = g4[d], gb = g4[d + 32];
+    o4[d] = oa * inv / (1.0 + exp(-ga));
+    o4[d + 32] = ob * inv / (1.0 + exp(-gb));
+}

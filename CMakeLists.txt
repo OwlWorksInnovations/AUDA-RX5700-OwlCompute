@@ -85,10 +85,12 @@ set(OWL_SHADERS
   matmul_q8
   matmul_q4k
   matmul_q4k_f16a
+  matmul_q4k_f16a_v4
   matmul_q4k_qkv_f16a
   matmul_q4k_sk
   matmul_q4k_swiglu
   matmul_q4k_swiglu_f16a
+  matmul_q4k_swiglu_f16a_v4
   matmul_q6k
   matmul_q6k_sk
   matmul_q6k_wide
@@ -98,6 +100,15 @@ set(OWL_SHADERS
   dequant_q6k_f16
   dequant_q8_0_f16
   rope_pos
+  matmul_q5k
+  dequant_q5k_f16
+  conv1d_silu
+  deltanet
+  attn_split256
+  attn_reduce256_gate
+  gated_rmsnorm
+  qgate_split
+  sigmoid_mul
   rope_kv_write
   qk_norm_inplace
   kv_cache_write
@@ -106,6 +117,7 @@ set(OWL_SHADERS
   attn_kv_reduce
   add_rmsnorm
   embedding_q4k
+  embedding_q6k
   argmax
   im2col
   dwconv2d
@@ -160,6 +172,8 @@ set(OWL_SHADER_VARIANTS
   "gemm_ql2t|gemm_ql|EPI=2,TRANSB=1"
   "matmul_f16p32n|matmul_f16p32|TRANSB=0"
   "matmul_f16p32t|matmul_f16p32|TRANSB=1"
+  "deltanet_fab|deltanet|FUSED_AB=1"
+  "matmul_q5k_f16a|matmul_q5k|F16A=1"
 )
 foreach(variant ${OWL_SHADER_VARIANTS})
   string(REPLACE "|" ";" parts "${variant}")

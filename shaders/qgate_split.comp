@@ -1,0 +1,22 @@
+#version 450
+
+// Split Qwen3.5 gated-attention q_proj output: QG [T, H, 2*D] -> Q [T, H*D], G [T, H*D].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QG { vec4 qg[]; };
+layout(std430, binding = 1) writeonly buffer Q { vec4 q[]; };
+layout(std430, binding = 2) writeonly buffer G { vec4 g[]; };
+
+layout(push_constant) uniform Push {
+    int n4;   // T * H * D / 4
+    int d4;   // D / 4
+} pc;
+
+void main() {
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.n4) return;
+    const int head = i / pc.d4, j = i - head * pc.d4;
+    const int src = head * 2 * pc.d4 + j;
+    q[i] = qg[src];
+    g[i] = qg[src + pc.d4];
+}

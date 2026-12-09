@@ -3,6 +3,7 @@
 #include "owl/tensor.hpp"
 
 #include <string>
+#include <utility>
 
 namespace owl {
 
@@ -135,7 +136,8 @@ float sum_squares(const std::vector<Tensor>& ts);
 Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_t K,
                    int ggml_type, const Tensor* bias = nullptr);
 // In-place rotary embedding at explicit starting position pos0 (mode 0=NeoX, 1=interleaved).
-void rope_pos_(const Tensor& x, int heads, int head_dim, int pos0, float theta, int mode = 0);
+void rope_pos_(const Tensor& x, int heads, int head_dim, int pos0, float theta, int mode = 0,
+               int rot_dim = 0);
 // Write fp32 K, V [T, kv_heads*head_dim] into fp16 KV cache [max_seq, kv_heads*head_dim] at pos0.
 void kv_cache_write_(const Tensor& k, const Tensor& v, const Tensor& k_cache,
                      const Tensor& v_cache, int pos0);
@@ -151,5 +153,13 @@ Tensor conv2d(const Tensor& x, const Tensor& w, const Tensor* bias, int stride, 
 Tensor maxpool2d(const Tensor& x, int k, int stride, int pad);
 Tensor upsample2d(const Tensor& x, int scale = 2);
 Tensor concat_ch(const Tensor& a, const Tensor& b);
+
+// Qwen3.5 hybrid (Gated DeltaNet) ops; head dims fixed at 128 for the linear-attention path.
+Tensor conv1d_silu_(const Tensor& x, const Tensor& w, const Tensor& state);
+Tensor deltanet_(const Tensor& qkv, const Tensor& alpha, const Tensor& beta, const Tensor& a_param,
+                 const Tensor& dt_bias, const Tensor& state, int nk, int nv);
+void gated_rmsnorm_(const Tensor& x, const Tensor& z, const Tensor& w, float eps);
+std::pair<Tensor, Tensor> qgate_split(const Tensor& qg, int heads, int head_dim);
+void sigmoid_mul_(const Tensor& x, const Tensor& g);
 
 }  // namespace owl

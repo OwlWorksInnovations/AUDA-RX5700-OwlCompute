@@ -280,7 +280,7 @@ Tensor matmul_f16_kernel(const Tensor& a16, const Tensor& b16, std::int64_t M, s
   // instead of falling back to the slow 64x64 matmul_f16p or wasting 128-row tiles.
   const bool small_tiles = !big && kind == "fp16p";
   const bool use32 = (kind != "fp16") && batch == 1 && !trans_a && (N % 64) == 0 && (K % 32) == 0 &&
-                     ((big && M > 128 && (M % 128) <= 48) || small_tiles);
+                     ((big && M > 128 && (M % 128) != 0 && (M % 128) <= 48) || small_tiles);
   if (use32) {
     const char* sh32 = trans_b ? "matmul_f16p32t" : "matmul_f16p32n";
     const std::int64_t tiles32 = ((M + 31) / 32) * (N / 64);
@@ -1842,7 +1842,7 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
   }
   // Fast prefill path (M >= 16): dequantize quantized weights once into a pooled FP16
   // buffer and run our ~9-10 TFLOP/s packed-FP16 GEMM (instead of re-reading weights M times).
-  if (M >= 16 && (ggml_type == 8 || ggml_type == 12 || ggml_type == 14)) {
+  if (M >= 16 && (ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14)) {
     const char* dq_shader = nullptr;
     std::uint32_t gx = 0;
     if (ggml_type == 8) {
@@ -1852,6 +1852,10 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
     } else if (ggml_type == 12) {
       if ((K % 256) != 0) fail("matmul_gguf Q4_K requires K % 256 == 0");
       dq_shader = "dequant_q4k_f16";
+      gx = static_cast<std::uint32_t>(K / 256);
+    } else if (ggml_type == 13) {
+      if ((K % 256) != 0) fail("matmul_gguf Q5_K requires K % 256 == 0");
+      dq_shader = "dequant_q5k_f16";
       gx = static_cast<std::uint32_t>(K / 256);
     } else {
       if ((K % 256) != 0) fail("matmul_gguf Q6_K requires K % 256 == 0");
@@ -1875,9 +1879,13 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
     if ((K % 256) != 0) fail("matmul_gguf Q4_K requires K % 256 == 0");
     shader = "matmul_q4k";
     cols_per_wg = 4u;
+  } else if (ggml_type == 13) {
+    if ((K % 256) != 0) fail("matmul_gguf Q5_K requires K % 256 == 0");
+    shader = "matmul_q5k";
+    cols_per_wg = 4u;
   } else if (ggml_type == 14) {
     if ((K % 256) != 0) fail("matmul_gguf Q6_K requires K % 256 == 0");
-    shader = (N >= 8192 && K <= 4096) ? "matmul_q6k_wide" : "matmul_q6k";
+    shader = (N >= 4096) ? "matmul_q6k_wide" : "matmul_q6k";
     cols_per_wg = 4u;
   } else {
     fail("matmul_gguf: unsupported ggml_type " + std::to_string(ggml_type));
@@ -1889,17 +1897,19 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
   return out;
 }
 
-void rope_pos_(const Tensor& x, int heads, int head_dim, int pos0, float theta, int mode) {
+void rope_pos_(const Tensor& x, int heads, int head_dim, int pos0, float theta, int mode,
+               int rot_dim) {
   expect_float(x, "rope_pos_");
   expect_2d(x, "rope_pos_");
   const int T = static_cast<int>(x.shape()[0]);
+  const int rot = rot_dim > 0 ? rot_dim : head_dim;
   struct Push {
     int T, heads, dim, pos0;
     float theta;
-    int mode;
-  } pc{T, heads, head_dim, pos0, theta, mode};
+    int mode, rot;
+  } pc{T, heads, head_dim, pos0, theta, mode, rot};
   x.context().dispatch("rope_pos", {x.buffer().get()}, &pc, sizeof(pc),
-                       ceildiv(static_cast<std::uint32_t>(T * heads * (head_dim / 2)), 256u));
+                       ceildiv(static_cast<std::uint32_t>(T * heads * (rot / 2)), 256u));
 }
 
 void kv_cache_write_(const Tensor& k, const Tensor& v, const Tensor& k_cache,
@@ -2039,6 +2049,80 @@ Tensor concat_ch(const Tensor& a, const Tensor& b) {
   y.context().dispatch("concat2", {a.buffer().get(), b.buffer().get(), y.buffer().get()}, &pc,
                        sizeof(pc), ceildiv(static_cast<std::uint32_t>(na + nb), 256u));
   return y;
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Qwen3.5 hybrid ops (Gated DeltaNet linear attention + gated full attention)
+// ---------------------------------------------------------------------------------------------
+Tensor conv1d_silu_(const Tensor& x, const Tensor& w, const Tensor& state) {
+  expect_float(x, "conv1d_silu_");
+  expect_2d(x, "conv1d_silu_");
+  const std::int64_t T = x.shape()[0], C = x.shape()[1];
+  if (static_cast<std::int64_t>(w.numel()) != C * 4) fail("conv1d_silu_: weight must be [C, 4]");
+  if (static_cast<std::int64_t>(state.numel()) != C * 3) fail("conv1d_silu_: state must be [3, C]");
+  Tensor out = make_tensor(x.context_ptr(), {T, C}, DType::Float32, false);
+  struct Push { int T, C; } pc{static_cast<int>(T), static_cast<int>(C)};
+  out.context().dispatch("conv1d_silu",
+                         {x.buffer().get(), w.buffer().get(), state.buffer().get(), out.buffer().get()},
+                         &pc, sizeof(pc), ceildiv(static_cast<std::uint32_t>(C), 256u), 1u, 1u,
+                         (1u << 2) | (1u << 3));
+  return out;
+}
+
+Tensor deltanet_(const Tensor& qkv, const Tensor& alpha, const Tensor& beta, const Tensor& a_param,
+                 const Tensor& dt_bias, const Tensor& state, int nk, int nv) {
+  expect_float(qkv, "deltanet_");
+  const std::int64_t T = qkv.shape()[0];
+  if (qkv.shape()[1] != static_cast<std::int64_t>(2 * nk + nv) * 128)
+    fail("deltanet_: qkv width must be (2*nk + nv) * 128");
+  if (static_cast<std::int64_t>(state.numel()) != static_cast<std::int64_t>(nv) * 128 * 128) fail("deltanet_: bad state size");
+  if (nv % nk) fail("deltanet_: nv must be a multiple of nk");
+  Tensor out = make_tensor(qkv.context_ptr(), {T, static_cast<std::int64_t>(nv) * 128},
+                           DType::Float32, false);
+  struct Push { int T, nk, nv, Hd; } pc{static_cast<int>(T), nk, nv, 0};
+  out.context().dispatch("deltanet",
+                         {qkv.buffer().get(), alpha.buffer().get(), beta.buffer().get(),
+                          a_param.buffer().get(), dt_bias.buffer().get(), state.buffer().get(),
+                          out.buffer().get()},
+                         &pc, sizeof(pc), static_cast<std::uint32_t>(nv), 4u, 1u,
+                         (1u << 5) | (1u << 6));
+  return out;
+}
+
+void gated_rmsnorm_(const Tensor& x, const Tensor& z, const Tensor& w, float eps) {
+  expect_float(x, "gated_rmsnorm_");
+  expect_2d(x, "gated_rmsnorm_");
+  const std::int64_t T = x.shape()[0], HD = x.shape()[1];
+  if (w.numel() != 128 || HD % 128) fail("gated_rmsnorm_: head dim must be 128");
+  struct Push { int T, H; float eps; } pc{static_cast<int>(T), static_cast<int>(HD / 128), eps};
+  x.context().dispatch("gated_rmsnorm", {x.buffer().get(), z.buffer().get(), w.buffer().get()},
+                       &pc, sizeof(pc), static_cast<std::uint32_t>(HD / 128),
+                       static_cast<std::uint32_t>(T), 1u, 1u << 0);
+}
+
+std::pair<Tensor, Tensor> qgate_split(const Tensor& qg, int heads, int head_dim) {
+  expect_float(qg, "qgate_split");
+  expect_2d(qg, "qgate_split");
+  const std::int64_t T = qg.shape()[0];
+  const std::int64_t HD = static_cast<std::int64_t>(heads) * head_dim;
+  if (qg.shape()[1] != 2 * HD || head_dim % 4) fail("qgate_split: expected [T, 2*heads*head_dim]");
+  Tensor q = make_tensor(qg.context_ptr(), {T, HD}, DType::Float32, false);
+  Tensor g = make_tensor(qg.context_ptr(), {T, HD}, DType::Float32, false);
+  struct Push { int n4, d4; } pc{static_cast<int>(T * HD / 4), head_dim / 4};
+  q.context().dispatch("qgate_split", {qg.buffer().get(), q.buffer().get(), g.buffer().get()},
+                       &pc, sizeof(pc), ceildiv(static_cast<std::uint32_t>(pc.n4), 256u), 1u, 1u,
+                       (1u << 1) | (1u << 2));
+  return {q, g};
+}
+
+void sigmoid_mul_(const Tensor& x, const Tensor& g) {
+  expect_float(x, "sigmoid_mul_");
+  expect_contiguous_shape(x, g.shape(), "sigmoid_mul_");
+  if (x.numel() % 4) fail("sigmoid_mul_: numel must be a multiple of 4");
+  struct Push { int n4; } pc{static_cast<int>(x.numel() / 4)};
+  x.context().dispatch("sigmoid_mul", {x.buffer().get(), g.buffer().get()}, &pc, sizeof(pc),
+                       ceildiv(static_cast<std::uint32_t>(pc.n4), 256u), 1u, 1u, 1u << 0);
 }
 
 }  // namespace owl

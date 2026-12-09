@@ -49,6 +49,18 @@ in the library, so there is no shader tooling at run time.
   (**218 tok/s** on Qwen2.5-1.5B Q4_K_M, **+54% faster than `llama.cpp` Vulkan**),
   and on-the-fly PEFT or `.gguf` LoRA overlay for Qwen2/2.5, Llama, Mistral,
   and SmolLM models.
+- **Qwen3.5 hybrid GGUF inference (`python/owlcompute/qwen35.py`)**: arch `qwen35`
+  (18 Gated DeltaNet linear-attention layers + 6 gated full-attention layers in
+  Qwen3.5-2B). New kernels: `matmul_q5k` (+ fp16-activation variant) and
+  `dequant_q5k_f16`, causal `conv1d_silu` with persistent state, the gated
+  delta-rule recurrence `deltanet` (decode variant `deltanet_fab` fuses the
+  alpha/beta projections), `gated_rmsnorm`, `qgate_split`, partial RoPE
+  (`rope_pos` `rot_dim`), split-KV `attn_split256` + `attn_reduce256_gate` for
+  head_dim 256, and `embedding_q6k`. `GGUFModel(...)` returns a
+  `Qwen35GGUFModel` automatically and drives the C++ `OwlQwen35Runner`:
+  **~185 tok/s decode, ~2,050 tok/s prefill (1K tokens)** on Qwen3.5-2B
+  Q4_K_M. Validated against HF transformers (`tests/qwen35_ref.py`,
+  `tests/test_qwen35_gpu.py`, `tests/test_qwen35_ops.py`).
 - **YOLO / PyTorch CNN acceleration (`python/owlcompute/yolo.py`, `examples/run_yolo.py`)**:
   GPU `conv2d` (`im2col` + packed-fp16/reg128 GEMM, zero-copy `1×1`, and
   depthwise `dwconv2d`), fused `bias_act_nchw` (SiLU/Sigmoid), `maxpool2d`,

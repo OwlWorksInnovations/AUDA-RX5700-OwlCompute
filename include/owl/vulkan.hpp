@@ -227,6 +227,12 @@ class Context : public std::enable_shared_from_this<Context> {
 
   std::unordered_map<std::uint32_t, VkDescriptorSetLayout> descriptor_layouts_;
   std::unordered_map<std::string, PipelineEntry> pipelines_;
+  struct FastPipelineKey {
+    const char* name;
+    std::uint32_t bindings;
+    PipelineEntry* entry;
+  };
+  std::unordered_map<std::uint64_t, FastPipelineKey> fast_pipelines_;
   std::vector<PendingDestroy> pending_destroy_;
   // Released buffers keep their memory binding (a VkBuffer may only be bound
   // once) and are reused whole by size. Reuse is allowed while recording: the

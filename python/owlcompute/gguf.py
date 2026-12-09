@@ -25,6 +25,7 @@ GGML_F32 = 0
 GGML_F16 = 1
 GGML_Q8_0 = 8
 GGML_Q4_K = 12
+GGML_Q5_K = 13
 GGML_Q6_K = 14
 
 # (block_elements, block_bytes)
@@ -33,6 +34,7 @@ GGML_BLOCK_INFO = {
     GGML_F16: (1, 2),
     GGML_Q8_0: (32, 34),
     GGML_Q4_K: (256, 144),
+    GGML_Q5_K: (256, 176),
     GGML_Q6_K: (256, 210),
 }
 
@@ -75,7 +77,10 @@ class GGUFFile:
 
     def close(self) -> None:
         if getattr(self, "_mm", None) is not None:
-            self._mm.close()
+            try:
+                self._mm.close()
+            except BufferError:  # numpy views of the mapping are still alive; GC unmaps later
+                pass
             self._mm = None
         if getattr(self, "_fp", None) is not None:
             self._fp.close()
@@ -202,6 +207,34 @@ def dequant_row_q4_k(row_bytes: np.ndarray) -> np.ndarray:
     return out.reshape(-1)
 
 
+def dequant_row_q5_k(row_bytes: np.ndarray) -> np.ndarray:
+    """Dequantize GGML Q5_K super-blocks (176 bytes / 256 elements) to float32."""
+    b = row_bytes.reshape(-1, 176)
+    nb = b.shape[0]
+    d = b[:, 0:2].view(np.float16).astype(np.float32).reshape(nb, 1)
+    dmin = b[:, 2:4].view(np.float16).astype(np.float32).reshape(nb, 1)
+    sc = b[:, 4:16].astype(np.uint32)
+    qh = b[:, 16:48].astype(np.uint32)
+    qs = b[:, 48:176].astype(np.uint32)
+    out = np.empty((nb, 256), dtype=np.float32)
+    for ch in range(4):
+        j0, j1 = 2 * ch, 2 * ch + 1
+        if j0 < 4:
+            s0, m0 = sc[:, j0] & 63, sc[:, j0 + 4] & 63
+            s1, m1 = sc[:, j1] & 63, sc[:, j1 + 4] & 63
+        else:
+            s0 = (sc[:, j0 + 4] & 15) | ((sc[:, j0 - 4] >> 6) << 4)
+            m0 = (sc[:, j0 + 4] >> 4) | ((sc[:, j0] >> 6) << 4)
+            s1 = (sc[:, j1 + 4] & 15) | ((sc[:, j1 - 4] >> 6) << 4)
+            m1 = (sc[:, j1 + 4] >> 4) | ((sc[:, j1] >> 6) << 4)
+        q = qs[:, ch * 32:(ch + 1) * 32]
+        lo = (q & 0xF) + (((qh >> (2 * ch)) & 1) << 4)
+        hi = (q >> 4) + (((qh >> (2 * ch + 1)) & 1) << 4)
+        out[:, ch * 64:ch * 64 + 32] = d * s0[:, None] * lo - dmin * m0[:, None]
+        out[:, ch * 64 + 32:ch * 64 + 64] = d * s1[:, None] * hi - dmin * m1[:, None]
+    return out.reshape(-1)
+
+
 def dequant_row_q6_k(row_bytes: np.ndarray) -> np.ndarray:
     """Dequantize one row of GGML Q6_K super-blocks (210 bytes / 256 elements) to float32."""
     b = row_bytes.reshape(-1, 210)
@@ -244,7 +277,7 @@ class GGUFLinear:
         elif self.ggml_type == GGML_F16:
             arr = np.frombuffer(raw, dtype=np.float16).reshape(self.N, self.K)
             self.w = ctx.tensor((self.N, self.K), dtype=np.float16, data=arr)
-        elif self.ggml_type in (GGML_Q8_0, GGML_Q4_K, GGML_Q6_K):
+        elif self.ggml_type in (GGML_Q8_0, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K):
             arr = np.frombuffer(raw, dtype=np.int8)
             self.w = ctx.tensor((arr.size,), dtype=np.int8, data=arr)
         else:
@@ -293,7 +326,18 @@ class GGUFLayer:
 
 
 class GGUFModel:
-    """Llama / Qwen2 / Mistral GGUF model runner with GPU KV cache & LoRA overlay."""
+    """Llama / Qwen2 / Mistral GGUF model runner with GPU KV cache & LoRA overlay.
+
+    Qwen3.5 hybrid files (arch `qwen35`) transparently return a Qwen35GGUFModel instead."""
+
+    def __new__(cls, ctx=None, gguf_path=None, *args, **kwargs):
+        if cls is GGUFModel and gguf_path is not None:
+            with GGUFFile(gguf_path) as gf:
+                arch = str(gf.meta.get("general.architecture", ""))
+            if arch == "qwen35":
+                from owlcompute.qwen35 import Qwen35GGUFModel
+                return super().__new__(Qwen35GGUFModel)
+        return super().__new__(cls)
 
     def __init__(self, ctx: owl.Context, gguf_path: str | Path, max_seq: int = 2048,
                  verbose: bool = True):

@@ -14,17 +14,18 @@ layout(push_constant) uniform Push {
     int pos0;
     float theta;
     int mode;
+    int rot;     // rotary dims (<= dim); dims >= rot pass through
 } pc;
 
 void main() {
-    const int half_dim = pc.dim >> 1;
+    const int half_dim = pc.rot >> 1;
     const int idx = int(gl_GlobalInvocationID.x);
     if (idx >= pc.T * pc.heads * half_dim) return;
     const int i = idx % half_dim;
     const int h = (idx / half_dim) % pc.heads;
     const int t = idx / (half_dim * pc.heads);
     const float pos = float(pc.pos0 + t);
-    const float inv_freq = 1.0 / pow(pc.theta, float(2 * i) / float(pc.dim));
+    const float inv_freq = 1.0 / pow(pc.theta, float(2 * i) / float(pc.rot));
     const float angle = pos * inv_freq;
     const float c = cos(angle);
     const float s = sin(angle);

@@ -763,11 +763,58 @@ OwlTensor* owl_matmul_gguf(OwlTensor* a, OwlTensor* w, int64_t N, int64_t K, int
                                 bias ? &bias->tensor : nullptr));
 }
 
-int owl_rope_pos(OwlTensor* x, int heads, int head_dim, int pos0, float theta, int mode) {
+OwlTensor* owl_conv1d_silu(OwlTensor* x, OwlTensor* w, OwlTensor* state) {
+  OWL_CAPI_TRY(check_tensor(x) && check_tensor(w) && check_tensor(state),
+               owl::conv1d_silu_(x->tensor, w->tensor, state->tensor));
+}
+OwlTensor* owl_deltanet(OwlTensor* qkv, OwlTensor* alpha, OwlTensor* beta, OwlTensor* a_param,
+                        OwlTensor* dt_bias, OwlTensor* state, int nk, int nv) {
+  OWL_CAPI_TRY(check_tensor(qkv) && check_tensor(alpha) && check_tensor(beta) &&
+                   check_tensor(a_param) && check_tensor(dt_bias) && check_tensor(state),
+               owl::deltanet_(qkv->tensor, alpha->tensor, beta->tensor, a_param->tensor,
+                              dt_bias->tensor, state->tensor, nk, nv));
+}
+OwlTensor* owl_qgate_split(OwlTensor* qg, int heads, int head_dim, OwlTensor** gate_out) {
+  if (!check_tensor(qg) || !gate_out) return nullptr;
+  try {
+    g_error.clear();
+    auto qg_pair = owl::qgate_split(qg->tensor, heads, head_dim);
+    *gate_out = wrap(qg_pair.second);
+    return wrap(qg_pair.first);
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+int owl_gated_rmsnorm(OwlTensor* x, OwlTensor* z, OwlTensor* w, float eps) {
+  if (!check_tensor(x) || !check_tensor(z) || !check_tensor(w)) return -1;
+  try {
+    g_error.clear();
+    owl::gated_rmsnorm_(x->tensor, z->tensor, w->tensor, eps);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+int owl_sigmoid_mul(OwlTensor* x, OwlTensor* g) {
+  if (!check_tensor(x) || !check_tensor(g)) return -1;
+  try {
+    g_error.clear();
+    owl::sigmoid_mul_(x->tensor, g->tensor);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_rope_pos(OwlTensor* x, int heads, int head_dim, int pos0, float theta, int mode,
+                 int rot_dim) {
   if (!check_tensor(x)) return -1;
   try {
     g_error.clear();
-    owl::rope_pos_(x->tensor, heads, head_dim, pos0, theta, mode);
+    owl::rope_pos_(x->tensor, heads, head_dim, pos0, theta, mode, rot_dim);
     return 0;
   } catch (const std::exception& e) {
     set_error(e);
@@ -842,6 +889,7 @@ const char* gguf_shader_name(int gtype) {
   if (gtype == 1) return "matmul_f16_vec";
   if (gtype == 8) return "matmul_q8_0";
   if (gtype == 12) return "matmul_q4k";
+  if (gtype == 13) return "matmul_q5k";
   if (gtype == 14) return "matmul_q6k";
   return nullptr;
 }
@@ -854,12 +902,18 @@ void dispatch_gguf_mv(owl::Context& ctx, const owl::Tensor& a, const owl::Tensor
   const owl::Buffer* abuf = a.buffer().get();
   if (gtype == 12) {
     if (a_f16 && a_f16->valid()) {
-      sh = "matmul_q4k_f16a";
+      sh = ((K % 1024) == 0) ? "matmul_q4k_f16a_v4" : "matmul_q4k_f16a";
       abuf = a_f16->buffer().get();
     }
     cols_per_wg = 4;
   } else if (gtype == 14) {
-    sh = (N >= 8192 && K <= 4096) ? "matmul_q6k_wide" : "matmul_q6k";
+    sh = (N >= 4096) ? "matmul_q6k_wide" : "matmul_q6k";
+    cols_per_wg = 4;
+  } else if (gtype == 13) {
+    if (a_f16 && a_f16->valid()) {
+      sh = "matmul_q5k_f16a";
+      abuf = a_f16->buffer().get();
+    }
     cols_per_wg = 4;
   }
   struct Push { int M, N, K, has_bias; } pc{1, N, K, bias.valid() ? 1 : 0};
@@ -1060,7 +1114,8 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
     owl::Tensor no_bias;
     if (L.tgate == 12 && L.tup == 12) {
       struct SwiPush { int M, N, K; } swp{1, F, H};
-      ctx.dispatch("matmul_q4k_swiglu_f16a",
+      const char* sw_sh = ((H % 1024) == 0) ? "matmul_q4k_swiglu_f16a_v4" : "matmul_q4k_swiglu_f16a";
+      ctx.dispatch(sw_sh,
                    {r->xn_f16.buffer().get(), L.wgate.buffer().get(), L.wup.buffer().get(),
                     r->f.buffer().get()},
                    &swp, sizeof(swp), static_cast<std::uint32_t>((F + 3) / 4), 1u, 1u, 1u << 3);
@@ -1074,7 +1129,7 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
     }
 
     int down_res = 1;
-    if (F >= 4096 && L.tdown == 14) {
+    if (H <= 2048 && F >= 4096 && L.tdown == 14) {
       constexpr int SK = 2;
       struct SkPush { int N, K, split_k; } skp{H, F, SK};
       ctx.dispatch("matmul_q6k_sk",
@@ -1195,9 +1250,375 @@ int owl_gguf_prefill(OwlGGUFRunner* r, const int* token_ids, int T, int pos0, fl
       owl::Tensor f = owl::silu_mul(g, u);
       owl::Tensor dn = owl::matmul_gguf(f, L.wdown, H, F, L.tdown, nullptr);
       h = owl::add(h, dn);
+      if ((i % 6) == 5 && i + 1 < r->n_layers) {
+        ctx.submit();
+      }
     }
 
     // 3. Final row RMSNorm + LM Head
+    owl::Tensor h_last = (T > 1) ? owl::slice_rows(h, T - 1, 1) : h;
+    h_last = owl::rms_norm(h_last, r->final_norm, r->eps);
+    owl::Tensor logits = owl::matmul_gguf(h_last, r->lm_head_w, r->vocab, H, r->lm_head_type, nullptr);
+    logits.download(out_logits, static_cast<std::size_t>(r->vocab) * sizeof(float));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+// =============================================================================================
+// Qwen3.5 hybrid runner (Gated DeltaNet + gated attention): zero-Python decode & prefill.
+// =============================================================================================
+struct OwlQwen35Runner {
+  std::shared_ptr<owl::Context> ctx;
+  int n_layers = 0, hidden = 0, ffn = 0, heads = 0, kv_heads = 0, head_dim = 0, rot_dim = 0;
+  int vocab = 0, nk = 0, nv = 0;
+  float eps = 1e-6f, theta = 1e7f, scale = 1.0f;
+  owl::Tensor emb_w, final_norm, lm_head_w;
+  int emb_type = 0, lm_head_type = 0;
+
+  struct Layer {
+    bool attn = false;
+    owl::Tensor ln1, ln2, wgate, wup, wdown;
+    int tgate = 0, tup = 0, tdown = 0;
+    // DeltaNet
+    owl::Tensor wqkv, wz, walpha, wbeta, wout, conv_w, a, dt, norm, conv_state, ssm_state, wab;
+    int tqkv = 0, tz = 0, talpha = 0, tbeta = 0, tout = 0;
+    // Attention
+    owl::Tensor wq, wk, wv, wo, qn, kn, kc, vc;
+    int tq = 0, tk = 0, tv = 0, to = 0;
+  };
+  std::vector<Layer> layers;
+
+  owl::Tensor h, xn, xn_f16, qkv, conv, z, al, be, o, qg, q, gate, k, v, att, mix;
+  owl::Tensor gbuf, ubuf, f, down_out, logits, pval, att_po, att_ml;
+  std::shared_ptr<owl::Buffer> pidx_host, out_ids_host;
+  static constexpr int kAttnSplits = 16;
+};
+
+namespace {
+void q35_embed(OwlQwen35Runner* r, const owl::Tensor& out, int token_id, int tok_slot, int rows) {
+  const char* sh = r->emb_type == 12 ? "embedding_q4k" : (r->emb_type == 14 ? "embedding_q6k" : nullptr);
+  if (!sh) throw std::runtime_error("Qwen35 runner supports Q4_K/Q6_K embeddings");
+  struct EmbPush { int token_id, H, tok_slot; } ep{token_id, r->hidden, tok_slot};
+  r->ctx->dispatch(sh, {r->emb_w.buffer().get(), out.buffer().get(), r->out_ids_host.get()}, &ep,
+                   sizeof(ep), static_cast<std::uint32_t>(r->hidden / 256),
+                   static_cast<std::uint32_t>(rows), 1u, 1u << 1);
+}
+
+struct AddRmsPush { int rows, cols; float eps; int has_res; };
+
+void q35_add_rmsnorm(OwlQwen35Runner* r, const owl::Tensor& res, const owl::Tensor& gamma, int has_res) {
+  AddRmsPush rp{1, r->hidden, r->eps, has_res};
+  const std::uint32_t mask = (has_res ? 1u : 0u) | (1u << 3) | (1u << 4);
+  r->ctx->dispatch("add_rmsnorm",
+                   {r->h.buffer().get(), res.buffer().get(), gamma.buffer().get(),
+                    r->xn.buffer().get(), r->xn_f16.buffer().get()},
+                   &rp, sizeof(rp), 1u, 1u, 1u, mask);
+}
+
+void q35_ffn(OwlQwen35Runner* r, const OwlQwen35Runner::Layer& L, int& down_res) {
+  auto& ctx = *r->ctx;
+  const int H = r->hidden, F = r->ffn;
+  owl::Tensor no_bias;
+  if (L.tgate == 12 && L.tup == 12) {
+    struct SwiPush { int M, N, K; } swp{1, F, H};
+    const char* sw_sh = ((H % 1024) == 0) ? "matmul_q4k_swiglu_f16a_v4" : "matmul_q4k_swiglu_f16a";
+    ctx.dispatch(sw_sh, {r->xn_f16.buffer().get(), L.wgate.buffer().get(), L.wup.buffer().get(),
+                         r->f.buffer().get()},
+                 &swp, sizeof(swp), static_cast<std::uint32_t>((F + 3) / 4), 1u, 1u, 1u << 3);
+  } else {
+    dispatch_gguf_mv(ctx, r->xn, L.wgate, r->gbuf, no_bias, F, H, L.tgate, &r->xn_f16);
+    dispatch_gguf_mv(ctx, r->xn, L.wup, r->ubuf, no_bias, F, H, L.tup, &r->xn_f16);
+    struct NPush { int n; } sp{F};
+    ctx.dispatch("silu_mul", {r->gbuf.buffer().get(), r->ubuf.buffer().get(), r->f.buffer().get()},
+                 &sp, sizeof(sp), static_cast<std::uint32_t>((F + 255) / 256), 1u, 1u, 1u << 2);
+  }
+  down_res = 1;
+  if (H <= 2048 && F >= 4096 && L.tdown == 14) {
+    const int SK = 2;
+    struct SkPush { int N, K, split_k; } skp{H, F, SK};
+    ctx.dispatch("matmul_q6k_sk",
+                 {r->f.buffer().get(), L.wdown.buffer().get(), r->down_out.buffer().get()},
+                 &skp, sizeof(skp), static_cast<std::uint32_t>((H + 3) / 4),
+                 static_cast<std::uint32_t>(SK), 1u, 1u << 2);
+    down_res = SK;
+  } else {
+    dispatch_gguf_mv(ctx, r->f, L.wdown, r->down_out, no_bias, H, F, L.tdown);
+  }
+}
+
+void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0, int out_slot) {
+  auto& ctx = *r->ctx;
+  const int H = r->hidden, nH = r->heads, nKV = r->kv_heads, D = r->head_dim;
+  const int qd = nH * D, kvd = nKV * D, conv_ch = (2 * r->nk + r->nv) * 128, vd = r->nv * 128;
+  owl::Tensor no_bias;
+  q35_embed(r, r->h, token_id, tok_slot, 1);
+  q35_add_rmsnorm(r, r->h, r->layers[0].ln1, 0);
+
+  for (int i = 0; i < r->n_layers; ++i) {
+    const auto& L = r->layers[static_cast<std::size_t>(i)];
+    int mix_res = 1;
+    if (!L.attn) {
+      dispatch_gguf_mv(ctx, r->xn, L.wqkv, r->qkv, no_bias, conv_ch, H, L.tqkv, &r->xn_f16);
+      dispatch_gguf_mv(ctx, r->xn, L.wz, r->z, no_bias, vd, H, L.tz, &r->xn_f16);
+      const bool fab = L.wab.valid();
+      if (!fab) {
+        dispatch_gguf_mv(ctx, r->xn, L.walpha, r->al, no_bias, r->nv, H, L.talpha, &r->xn_f16);
+        dispatch_gguf_mv(ctx, r->xn, L.wbeta, r->be, no_bias, r->nv, H, L.tbeta, &r->xn_f16);
+      }
+      struct ConvPush { int T, C; } cp{1, conv_ch};
+      ctx.dispatch("conv1d_silu", {r->qkv.buffer().get(), L.conv_w.buffer().get(),
+                                   L.conv_state.buffer().get(), r->conv.buffer().get()},
+                   &cp, sizeof(cp), static_cast<std::uint32_t>((conv_ch + 255) / 256), 1u, 1u,
+                   (1u << 2) | (1u << 3));
+      struct DnPush { int T, nk, nv, Hd; } dp{1, r->nk, r->nv, H};
+      ctx.dispatch(fab ? "deltanet_fab" : "deltanet",
+                   {r->conv.buffer().get(), fab ? r->xn.buffer().get() : r->al.buffer().get(),
+                    fab ? L.wab.buffer().get() : r->be.buffer().get(),
+                                L.a.buffer().get(), L.dt.buffer().get(), L.ssm_state.buffer().get(),
+                                r->o.buffer().get()},
+                   &dp, sizeof(dp), static_cast<std::uint32_t>(r->nv), 4u, 1u, (1u << 5) | (1u << 6));
+      struct GnPush { int T, H; float eps; } gp{1, r->nv, r->eps};
+      ctx.dispatch("gated_rmsnorm", {r->o.buffer().get(), r->z.buffer().get(), L.norm.buffer().get()},
+                   &gp, sizeof(gp), static_cast<std::uint32_t>(r->nv), 1u, 1u, 1u << 0);
+      dispatch_gguf_mv(ctx, r->o, L.wout, r->mix, no_bias, H, vd, L.tout);
+    } else {
+      dispatch_gguf_mv(ctx, r->xn, L.wq, r->qg, no_bias, 2 * qd, H, L.tq, &r->xn_f16);
+      dispatch_gguf_mv(ctx, r->xn, L.wk, r->k, no_bias, kvd, H, L.tk, &r->xn_f16);
+      dispatch_gguf_mv(ctx, r->xn, L.wv, r->v, no_bias, kvd, H, L.tv, &r->xn_f16);
+      struct SplitPush { int n4, d4; } sp{qd / 4, D / 4};
+      ctx.dispatch("qgate_split", {r->qg.buffer().get(), r->q.buffer().get(), r->gate.buffer().get()},
+                   &sp, sizeof(sp), static_cast<std::uint32_t>((qd / 4 + 255) / 256), 1u, 1u,
+                   (1u << 1) | (1u << 2));
+      struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{1, nH, nKV, D, r->eps};
+      ctx.dispatch("qk_norm_inplace", {r->q.buffer().get(), r->k.buffer().get(), L.qn.buffer().get(),
+                                       L.kn.buffer().get()},
+                   &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV), 1u, 1u, (1u << 0) | (1u << 1));
+      struct RopePush { int T, heads, dim, pos0; float theta; int mode, rot; };
+      RopePush rq{1, nH, D, pos0, r->theta, 0, r->rot_dim};
+      ctx.dispatch("rope_pos", {r->q.buffer().get()}, &rq, sizeof(rq),
+                   static_cast<std::uint32_t>((nH * r->rot_dim / 2 + 255) / 256), 1u, 1u, 1u);
+      RopePush rk{1, nKV, D, pos0, r->theta, 0, r->rot_dim};
+      ctx.dispatch("rope_pos", {r->k.buffer().get()}, &rk, sizeof(rk),
+                   static_cast<std::uint32_t>((nKV * r->rot_dim / 2 + 255) / 256), 1u, 1u, 1u);
+      struct KvPush { int T, kv_cols, pos0; } kp{1, kvd, pos0};
+      ctx.dispatch("kv_cache_write", {r->k.buffer().get(), r->v.buffer().get(), L.kc.buffer().get(),
+                                      L.vc.buffer().get()},
+                   &kp, sizeof(kp), static_cast<std::uint32_t>((kvd + 255) / 256), 1u, 1u,
+                   (1u << 2) | (1u << 3));
+      if (D == 256) {
+        constexpr int S = OwlQwen35Runner::kAttnSplits;
+        struct SplitPush { int H, kv_heads, pos0, S; float scale; } spp{nH, nKV, pos0, S, r->scale};
+        ctx.dispatch("attn_split256", {r->q.buffer().get(), L.kc.buffer().get(), L.vc.buffer().get(),
+                                       r->att_po.buffer().get(), r->att_ml.buffer().get()},
+                     &spp, sizeof(spp), static_cast<std::uint32_t>(S), static_cast<std::uint32_t>(nH),
+                     1u, (1u << 3) | (1u << 4));
+        struct RedPush { int H, S; } rdp{nH, S};
+        ctx.dispatch("attn_reduce256_gate", {r->att_po.buffer().get(), r->att_ml.buffer().get(),
+                                             r->gate.buffer().get(), r->att.buffer().get()},
+                     &rdp, sizeof(rdp), 1u, static_cast<std::uint32_t>(nH), 1u, 1u << 3);
+      } else {
+        struct AttnPush { int T, H, kv_heads, D, pos0; float scale; } ap{1, nH, nKV, D, pos0, r->scale};
+        ctx.dispatch("attn_kv", {r->q.buffer().get(), L.kc.buffer().get(), L.vc.buffer().get(),
+                                 r->att.buffer().get()},
+                     &ap, sizeof(ap), 1u, static_cast<std::uint32_t>(nH), 1u, 1u << 3);
+        struct SmPush { int n4; } smp{qd / 4};
+        ctx.dispatch("sigmoid_mul", {r->att.buffer().get(), r->gate.buffer().get()}, &smp,
+                     sizeof(smp), static_cast<std::uint32_t>((qd / 4 + 255) / 256), 1u, 1u, 1u << 0);
+      }
+      if (L.to == 12 && qd >= 4096) {
+        constexpr int SK = 2;
+        struct SkPush { int N, K, split_k; } skp{H, qd, SK};
+        ctx.dispatch("matmul_q4k_sk", {r->att.buffer().get(), L.wo.buffer().get(), r->mix.buffer().get()},
+                     &skp, sizeof(skp), static_cast<std::uint32_t>((H + 3) / 4),
+                     static_cast<std::uint32_t>(SK), 1u, 1u << 2);
+        mix_res = SK;
+      } else {
+        dispatch_gguf_mv(ctx, r->att, L.wo, r->mix, no_bias, H, qd, L.to);
+      }
+    }
+    q35_add_rmsnorm(r, r->mix, L.ln2, mix_res);
+    int down_res = 1;
+    q35_ffn(r, L, down_res);
+    const owl::Tensor& next_gamma =
+        (i + 1 < r->n_layers) ? r->layers[static_cast<std::size_t>(i + 1)].ln1 : r->final_norm;
+    q35_add_rmsnorm(r, r->down_out, next_gamma, down_res);
+  }
+
+  owl::Tensor nb;
+  dispatch_gguf_mv(ctx, r->xn, r->lm_head_w, r->logits, nb, r->vocab, H, r->lm_head_type);
+  struct ArgPush { int n, stage, out_slot; };
+  ArgPush a0{r->vocab, 0, -1};
+  ctx.dispatch("argmax", {r->logits.buffer().get(), r->pval.buffer().get(), r->pidx_host.get(),
+                          r->out_ids_host.get()},
+               &a0, sizeof(a0), 256u, 1u, 1u, (1u << 1) | (1u << 2));
+  ArgPush a1{256, 1, out_slot};
+  ctx.dispatch("argmax", {r->logits.buffer().get(), r->pval.buffer().get(), r->pidx_host.get(),
+                          r->out_ids_host.get()},
+               &a1, sizeof(a1), 1u, 1u, 1u, (1u << 1) | (1u << 2) | (out_slot >= 0 ? (1u << 3) : 0u));
+}
+}  // namespace
+
+OwlQwen35Runner* owl_qwen35_runner_create(OwlContext* ctx, const int* dims, const float* fparams,
+                                          OwlTensor* emb_w, int emb_type, OwlTensor* final_norm,
+                                          OwlTensor* lm_head_w, int lm_head_type) {
+  if (!ctx || !ctx->ctx || !dims || !fparams || !check_tensor(emb_w) || !check_tensor(final_norm) ||
+      !check_tensor(lm_head_w))
+    return nullptr;
+  try {
+    auto* r = new OwlQwen35Runner();
+    r->ctx = ctx->ctx;
+    r->n_layers = dims[0]; r->hidden = dims[1]; r->ffn = dims[2]; r->heads = dims[3];
+    r->kv_heads = dims[4]; r->head_dim = dims[5]; r->rot_dim = dims[6]; r->vocab = dims[7];
+    r->nk = dims[8]; r->nv = dims[9];
+    r->eps = fparams[0]; r->theta = fparams[1];
+    r->scale = 1.0f / std::sqrt(static_cast<float>(r->head_dim));
+    r->emb_w = emb_w->tensor; r->emb_type = emb_type;
+    r->final_norm = final_norm->tensor;
+    r->lm_head_w = lm_head_w->tensor; r->lm_head_type = lm_head_type;
+    r->layers.resize(static_cast<std::size_t>(r->n_layers));
+    auto mk = [&](std::vector<std::int64_t> sh, owl::DType dt = owl::DType::Float32) {
+      return owl::tensor_zeros(r->ctx, std::move(sh), dt, false);
+    };
+    const std::int64_t H = r->hidden, qd = static_cast<std::int64_t>(r->heads) * r->head_dim;
+    const std::int64_t kvd = static_cast<std::int64_t>(r->kv_heads) * r->head_dim;
+    const std::int64_t conv_ch = (2 * r->nk + r->nv) * 128, vd = r->nv * 128;
+    r->h = mk({1, H}); r->xn = mk({1, H}); r->xn_f16 = mk({1, H}, owl::DType::Float16);
+    r->qkv = mk({1, conv_ch}); r->conv = mk({1, conv_ch}); r->z = mk({1, vd});
+    r->al = mk({1, r->nv}); r->be = mk({1, r->nv}); r->o = mk({1, vd});
+    r->qg = mk({1, 2 * qd}); r->q = mk({1, qd}); r->gate = mk({1, qd});
+    r->k = mk({1, kvd}); r->v = mk({1, kvd}); r->att = mk({1, qd}); r->mix = mk({4, H});
+    r->gbuf = mk({1, r->ffn}); r->ubuf = mk({1, r->ffn}); r->f = mk({1, r->ffn});
+    r->down_out = mk({4, H}); r->logits = mk({1, r->vocab}); r->pval = mk({256});
+    r->att_po = mk({OwlQwen35Runner::kAttnSplits, qd});
+    r->att_ml = mk({OwlQwen35Runner::kAttnSplits, 2 * r->heads});
+    r->pidx_host = r->ctx->create_buffer(256 * sizeof(int), false);
+    r->out_ids_host = r->ctx->create_buffer(1024 * sizeof(int), false);
+    return r;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+void owl_qwen35_runner_destroy(OwlQwen35Runner* r) { delete r; }
+
+int owl_qwen35_runner_set_layer(OwlQwen35Runner* r, int idx, int is_attn, OwlTensor* const* t,
+                                const int* ty) {
+  if (!r || idx < 0 || idx >= r->n_layers || !t || !ty) return -1;
+  auto& L = r->layers[static_cast<std::size_t>(idx)];
+  auto get = [&](int i) { return t[i] ? t[i]->tensor : owl::Tensor(); };
+  L.attn = is_attn != 0;
+  L.ln1 = get(0); L.ln2 = get(1); L.wgate = get(2); L.wup = get(3); L.wdown = get(4);
+  L.tgate = ty[0]; L.tup = ty[1]; L.tdown = ty[2];
+  if (!L.attn) {
+    L.wqkv = get(5); L.wz = get(6); L.walpha = get(7); L.wbeta = get(8); L.wout = get(9);
+    L.conv_w = get(10); L.a = get(11); L.dt = get(12); L.norm = get(13);
+    L.conv_state = get(14); L.ssm_state = get(15); L.wab = get(16);
+    L.tqkv = ty[3]; L.tz = ty[4]; L.talpha = ty[5]; L.tbeta = ty[6]; L.tout = ty[7];
+  } else {
+    L.wq = get(5); L.wk = get(6); L.wv = get(7); L.wo = get(8);
+    L.qn = get(9); L.kn = get(10); L.kc = get(11); L.vc = get(12);
+    L.tq = ty[3]; L.tk = ty[4]; L.tv = ty[5]; L.to = ty[6];
+  }
+  return 0;
+}
+
+int owl_qwen35_reset_state(OwlQwen35Runner* r) {
+  if (!r) return -1;
+  try {
+    for (auto& L : r->layers) {
+      if (L.attn) continue;
+      for (const owl::Tensor* t : {&L.conv_state, &L.ssm_state}) {
+        struct { int n; } pc{static_cast<int>(t->numel())};
+        r->ctx->dispatch("zero", {t->buffer().get()}, &pc, sizeof(pc),
+                         static_cast<std::uint32_t>((pc.n + 255) / 256), 1u, 1u, 1u);
+      }
+    }
+    r->ctx->submit();
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_qwen35_decode_greedy_batch(OwlQwen35Runner* r, int first_token_id, int pos0, int n_tokens,
+                                   int* out_ids) {
+  if (!r || n_tokens <= 0 || n_tokens > 1024 || !out_ids) return -1;
+  try {
+    for (int s = 0; s < n_tokens; ++s) {
+      q35_record_decode(r, s == 0 ? first_token_id : 0, s == 0 ? -1 : s - 1, pos0 + s, s);
+      if ((s & 7) == 7 && s + 1 < n_tokens) r->ctx->submit();
+    }
+    r->ctx->download(*r->out_ids_host, out_ids, static_cast<std::size_t>(n_tokens) * sizeof(int));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_qwen35_decode_logits(OwlQwen35Runner* r, int token_id, int pos0, float* out_logits) {
+  if (!r || !out_logits) return -1;
+  try {
+    q35_record_decode(r, token_id, -1, pos0, -1);
+    r->logits.download(out_logits, static_cast<std::size_t>(r->vocab) * sizeof(float));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_qwen35_prefill(OwlQwen35Runner* r, const int* token_ids, int T, int pos0, float* out_logits) {
+  if (!r || !token_ids || T <= 0 || T > 1024 || !out_logits) return -1;
+  try {
+    auto& ctx = *r->ctx;
+    const int H = r->hidden, F = r->ffn, nH = r->heads, nKV = r->kv_heads, D = r->head_dim;
+    const int qd = nH * D, kvd = nKV * D, conv_ch = (2 * r->nk + r->nv) * 128, vd = r->nv * 128;
+    ctx.upload_inline(*r->out_ids_host, token_ids, static_cast<std::size_t>(T) * sizeof(int));
+    owl::Tensor h = owl::tensor_zeros(r->ctx, {T, H}, owl::DType::Float32, false);
+    q35_embed(r, h, 0, -2, T);
+    for (int i = 0; i < r->n_layers; ++i) {
+      const auto& L = r->layers[static_cast<std::size_t>(i)];
+      owl::Tensor xn = owl::rms_norm(h, L.ln1, r->eps);
+      owl::Tensor mix;
+      if (!L.attn) {
+        owl::Tensor qkv = owl::matmul_gguf(xn, L.wqkv, conv_ch, H, L.tqkv, nullptr);
+        owl::Tensor z = owl::matmul_gguf(xn, L.wz, vd, H, L.tz, nullptr);
+        owl::Tensor al = owl::matmul_gguf(xn, L.walpha, r->nv, H, L.talpha, nullptr);
+        owl::Tensor be = owl::matmul_gguf(xn, L.wbeta, r->nv, H, L.tbeta, nullptr);
+        owl::Tensor conv = owl::conv1d_silu_(qkv, L.conv_w, L.conv_state);
+        owl::Tensor o = owl::deltanet_(conv, al, be, L.a, L.dt, L.ssm_state, r->nk, r->nv);
+        owl::gated_rmsnorm_(o, z, L.norm, r->eps);
+        mix = owl::matmul_gguf(o, L.wout, H, vd, L.tout, nullptr);
+      } else {
+        owl::Tensor qg = owl::matmul_gguf(xn, L.wq, 2 * qd, H, L.tq, nullptr);
+        auto qgp = owl::qgate_split(qg, nH, D);
+        owl::Tensor k = owl::matmul_gguf(xn, L.wk, kvd, H, L.tk, nullptr);
+        owl::Tensor v = owl::matmul_gguf(xn, L.wv, kvd, H, L.tv, nullptr);
+        struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{T, nH, nKV, D, r->eps};
+        ctx.dispatch("qk_norm_inplace", {qgp.first.buffer().get(), k.buffer().get(),
+                                         L.qn.buffer().get(), L.kn.buffer().get()},
+                     &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV),
+                     static_cast<std::uint32_t>(T), 1u, (1u << 0) | (1u << 1));
+        owl::rope_pos_(qgp.first, nH, D, pos0, r->theta, 0, r->rot_dim);
+        owl::rope_pos_(k, nKV, D, pos0, r->theta, 0, r->rot_dim);
+        owl::kv_cache_write_(k, v, L.kc, L.vc, pos0);
+        owl::Tensor att = owl::attn_kv(qgp.first, L.kc, L.vc, nH, nKV, D, pos0, r->scale);
+        owl::sigmoid_mul_(att, qgp.second);
+        mix = owl::matmul_gguf(att, L.wo, H, qd, L.to, nullptr);
+      }
+      h = owl::add(h, mix);
+      owl::Tensor xn2 = owl::rms_norm(h, L.ln2, r->eps);
+      owl::Tensor g = owl::matmul_gguf(xn2, L.wgate, F, H, L.tgate, nullptr);
+      owl::Tensor u = owl::matmul_gguf(xn2, L.wup, F, H, L.tup, nullptr);
+      h = owl::add(h, owl::matmul_gguf(owl::silu_mul(g, u), L.wdown, H, F, L.tdown, nullptr));
+      if ((i % 6) == 5 && i + 1 < r->n_layers) ctx.submit();
+    }
     owl::Tensor h_last = (T > 1) ? owl::slice_rows(h, T - 1, 1) : h;
     h_last = owl::rms_norm(h_last, r->final_norm, r->eps);
     owl::Tensor logits = owl::matmul_gguf(h_last, r->lm_head_w, r->vocab, H, r->lm_head_type, nullptr);

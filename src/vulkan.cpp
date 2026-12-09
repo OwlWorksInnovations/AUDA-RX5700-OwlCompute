@@ -1113,10 +1113,36 @@ namespace owl
   Context::PipelineEntry &Context::pipeline_entry(const char *shader,
                                                   std::uint32_t binding_count)
   {
+    // Zero-allocation FNV-1a fast path (avoids std::string allocations per dispatch).
+    std::uint64_t h = 14695981039346656037ULL ^ static_cast<std::uint64_t>(binding_count);
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(shader); *p; ++p)
+    {
+      h ^= *p;
+      h *= 1099511628211ULL;
+    }
+    if (auto fit = fast_pipelines_.find(h); fit != fast_pipelines_.end())
+    {
+      if (fit->second.bindings == binding_count &&
+          (fit->second.name == shader || std::strcmp(fit->second.name, shader) == 0))
+        return *fit->second.entry;
+    }
+
     std::string key = std::string(shader) + "#" + std::to_string(binding_count);
     auto it = pipelines_.find(key);
     if (it != pipelines_.end())
+    {
+      const char *stable_name = it->first.c_str();
+      for (const auto &s : shaders::kShaders)
+      {
+        if (std::strcmp(s.name, shader) == 0)
+        {
+          stable_name = s.name;
+          break;
+        }
+      }
+      fast_pipelines_[h] = FastPipelineKey{stable_name, binding_count, &it->second};
       return it->second;
+    }
 
     const shaders::EmbeddedShader *found = nullptr;
     for (const auto &s : shaders::kShaders)
@@ -1218,6 +1244,8 @@ namespace owl
     PipelineEntry entry{p, pipeline_layout};
     auto [slot, inserted] = pipelines_.emplace(std::move(key), entry);
     (void)inserted;
+    fast_pipelines_[h] = FastPipelineKey{found ? found->name : slot->first.c_str(), binding_count,
+                                         &slot->second};
     return slot->second;
   }
 
