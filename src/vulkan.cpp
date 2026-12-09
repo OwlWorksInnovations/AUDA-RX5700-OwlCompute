@@ -392,6 +392,7 @@ namespace owl
     features12.shaderFloat16 = available12.shaderFloat16;
     features12.shaderInt8 = available12.shaderInt8;
     features12.storageBuffer8BitAccess = available12.storageBuffer8BitAccess;
+    features12.scalarBlockLayout = available12.scalarBlockLayout;
     info_.shader_float16 = available12.shaderFloat16 == VK_TRUE;
     VkPhysicalDeviceFeatures features{};
     features.shaderInt16 = available.shaderInt16;
@@ -1223,7 +1224,8 @@ namespace owl
   void Context::dispatch_impl(const char *shader, const Buffer *const *buffers,
                               std::size_t buffer_count, const void *push_constants,
                               std::uint32_t push_size, std::uint32_t groups_x,
-                              std::uint32_t groups_y, std::uint32_t groups_z)
+                              std::uint32_t groups_y, std::uint32_t groups_z,
+                              std::uint32_t write_mask)
   {
     if (groups_x == 0 || groups_y == 0 || groups_z == 0)
       return;
@@ -1265,6 +1267,7 @@ namespace owl
       mb.buffer = b->buffer_;
       mb.offset = 0;
       mb.size = VK_WHOLE_SIZE;
+      const_cast<Buffer *>(b)->dirty_ = false;
     }
     if (barrier_count > 0)
     {
@@ -1344,26 +1347,27 @@ namespace owl
 
     for (std::size_t i = 0; i < buffer_count; ++i)
     {
-      const_cast<Buffer *>(buffers[i])->dirty_ = true;
+      if ((write_mask & (1u << i)) != 0u)
+        const_cast<Buffer *>(buffers[i])->dirty_ = true;
     }
   }
 
   void Context::dispatch(const char *shader, const std::vector<const Buffer *> &buffers,
                          const void *push_constants, std::uint32_t push_size,
                          std::uint32_t groups_x, std::uint32_t groups_y,
-                         std::uint32_t groups_z)
+                         std::uint32_t groups_z, std::uint32_t write_mask)
   {
     dispatch_impl(shader, buffers.data(), buffers.size(), push_constants, push_size, groups_x,
-                  groups_y, groups_z);
+                  groups_y, groups_z, write_mask);
   }
 
   void Context::dispatch(const char *shader, std::initializer_list<const Buffer *> buffers,
                          const void *push_constants, std::uint32_t push_size,
                          std::uint32_t groups_x, std::uint32_t groups_y,
-                         std::uint32_t groups_z)
+                         std::uint32_t groups_z, std::uint32_t write_mask)
   {
     dispatch_impl(shader, buffers.begin(), buffers.size(), push_constants, push_size, groups_x,
-                  groups_y, groups_z);
+                  groups_y, groups_z, write_mask);
   }
 
 } // namespace owl

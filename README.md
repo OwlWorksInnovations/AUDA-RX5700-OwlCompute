@@ -7,7 +7,10 @@ Vulkan Compute only — no ROCm, no DirectML, no CPU fallback.
 It trains full **Qwen2.5-1.5B-Instruct** LoRA adapters end-to-end on the RX 5700
 in ~5.5 GB VRAM at **~1,500–1,750+ tokens/s** (~1.8–1.9 s per 8-sequence step),
 up from 257 tok/s in the initial autograd implementation, with PEFT-compatible
-adapter checkpoints and llama.cpp GGUF export.
+adapter checkpoints and llama.cpp GGUF export. It also runs **GGUF quantized LLM
+inference** (`Q4_K`/`Q6_K`/`Q8_0`/`F16`) directly in VRAM at **218 tok/s** on
+`Qwen2.5-1.5B-Instruct Q4_K_M` (**1.54× / +54% faster than `llama.cpp` Vulkan**
+on the same RX 5700), plus **YOLO/CNN vision ops** and **universal LoRA**.
 
 ## Why Vulkan
 
@@ -36,10 +39,16 @@ in the library, so there is no shader tooling at run time.
   for correctness checks.
 - **GGUF inference + GPU KV cache (`python/owlcompute/gguf.py`, `examples/run_gguf.py`)**:
   zero-dependency GGUF v2/v3 parser, raw quantized weight storage directly in
-  VRAM (`Q4_K`, `Q6_K`, `Q8_0`, `F16`, `F32` — `matmul_q4k`, `matmul_q6k`,
-  `matmul_q8_0`, `matmul_f16_vec`), causal GQA KV-cache attention (`attn_kv`,
-  `kv_cache_write`, `rope_pos`), and on-the-fly PEFT or `.gguf` LoRA adapter
-  overlay for Qwen2/2.5, Llama, Mistral, and SmolLM models.
+  VRAM (`Q4_K`, `Q6_K`, `Q8_0`, `F16`, `F32`), hand-tuned RDNA1 wave32 matvec
+  kernels (`matmul_q4k`, `matmul_q4k_f16a`, `matmul_q4k_swiglu_f16a`,
+  `matmul_q6k`, `matmul_q6k_wide`, `matmul_q6k_sk`, `matmul_q8_0`,
+  `matmul_f16_vec`), Split-K causal GQA KV-cache attention (`attn_kv_split` +
+  `attn_kv_reduce`), fused `add_rmsnorm` (emitting pre-swizzled FP16
+  activations), fused `rope_kv_write`, GPU `embedding_q4k` + `argmax`,
+  zero-overhead C++ `OwlGGUFRunner` with GPU-chained `decode_greedy_batch`
+  (**218 tok/s** on Qwen2.5-1.5B Q4_K_M, **+54% faster than `llama.cpp` Vulkan**),
+  and on-the-fly PEFT or `.gguf` LoRA overlay for Qwen2/2.5, Llama, Mistral,
+  and SmolLM models.
 - **YOLO / PyTorch CNN acceleration (`python/owlcompute/yolo.py`, `examples/run_yolo.py`)**:
   GPU `conv2d` (`im2col` + packed-fp16/reg128 GEMM, zero-copy `1×1`, and
   depthwise `dwconv2d`), fused `bias_act_nchw` (SiLU/Sigmoid), `maxpool2d`,
@@ -426,6 +435,40 @@ staging stores (neutral), 2D L2 workgroup swizzle (regresses `dx_down`),
 head-looped RoPE (strided accesses regress `+3.4 ms/step`), and per-buffer
 read-only hazard tracking (<= 1–3% ceiling).
 
+### GGUF Inference Benchmark (`Qwen2.5-1.5B-Instruct Q4_K_M` vs `llama.cpp` Vulkan)
+
+Measured head-to-head on the same **AMD Radeon RX 5700** (128-token prompt +
+64-token greedy decode, all 29/29 layers on GPU, 935 MiB quantized weights in
+VRAM):
+
+| Engine / Revision | Decode (64 tok) | Throughput | vs `llama.cpp` Vulkan |
+|---|---:|---:|---:|
+| **`llama.cpp` Vulkan** (`n_gpu_layers=99`) | 452.5 ms | **141.4 tok/s** | 1.00× (baseline) |
+| OwlCompute v0 (initial Python loop + separate bias) | 1085.0 ms | 59.0 tok/s | 0.42× |
+| OwlCompute v4 (C++ `OwlGGUFRunner` + fused bias + Q4_K + SwiGLU) | 449.2 ms | 142.5 tok/s | 1.01× |
+| OwlCompute v5 (`write_mask` + host-visible `pidx` + `attn_kv` v2) | 383.5 ms | 166.9 tok/s | 1.18× |
+| OwlCompute v6 (4-wave RDNA1 WGs + `uint16_t` `matmul_q6k` / `wide`) | 331.5 ms | 193.1 tok/s | 1.37× |
+| OwlCompute v7 (pre-swizzled FP16 activations + Split-K `attn_kv`) | 309.8 ms | **206.6 tok/s** | **1.46×** *(token-by-token)* |
+| **OwlCompute v10 (GPU-chained `decode_greedy_batch`)** | **293.1 ms** | **218.3 tok/s** | **1.54× (+54.4%)** |
+
+Key RDNA1 decode optimizations:
+- **4-wave workgroups (`local_size = 32×4`, 0 B LDS)** across `Q4_K`/`Q6_K`/SwiGLU:
+  doubles workgroup count on `N=1536` projections and improves WGP scheduling,
+  hitting **323 GB/s** on Q6_K `lm_head` (97% of raw BW ceiling) and **287 GB/s**
+  on fused Q4_K SwiGLU (91% of raw BW ceiling).
+- **Pre-swizzled FP16 activations**: `add_rmsnorm` writes both FP32 `xn` and
+  `(a0, a2), (a1, a3)` packed FP16 `xn_f16` in one pass, halving activation
+  loads and removing all `f32→f16` casts/swizzles in `matmul_q4k_f16a` and
+  `matmul_q4k_swiglu_f16a`.
+- **Split-K `attn_kv` (`S=4`) + Split-K `wdown` Q6_K (`S=2`)**: saturates all
+  36 CUs during attention (cutting `attn_kv` from 33.6 → 11.2 µs/layer) and
+  reduces `wdown` partials directly inside the following `add_rmsnorm` with zero
+  extra dispatches.
+- **Per-buffer `write_mask` + host-visible argmax + GPU-chained batch decode**:
+  lets `wq`/`wk`/`wv` overlap with zero barriers, removes staging-buffer fence
+  waits, and chains `argmax → embedding_q4k` directly on the GPU with
+  non-blocking ring submits to eliminate Windows WDDM inter-token idle gaps.
+
 ## Correctness
 
 `owl_tests` validates every matmul kernel against a CPU reference over edge
@@ -452,6 +495,8 @@ reports the maximum weight difference; the current result is below `1e-5`.
 | `examples/check_ops.py` | ok (fp16 max rel err 5.8e-4) |
 | `examples/transformer_lora.py` full / LoRA / QLoRA (200 steps) | acc 100% / 96.7% / 96.7% |
 | `examples/check_mixed.py` | fp16 / fp16p rel err ~7e-4 / ~1e-3 on C, dA, dB |
+| `examples/check_gguf.py` | **all ok** — `Q8_0` (`4.2e-7`), `Q4_K` (`5.7e-4`), `Q6_K` (`5.2e-4`), `F16` (`3.4e-7`), `attn_kv` (`9.4e-8`) |
+| `examples/check_yolo_ops.py` | **all ok** — `conv2d` (`3×3`, `1×1`, depthwise), `maxpool2d`, `upsample2d`, `concat_ch` |
 
 ## Environment variables
 

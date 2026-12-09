@@ -139,12 +139,34 @@ OWL_API int owl_adam_step(OwlTensor* param, OwlTensor* grad, OwlTensor* m, OwlTe
 OWL_API int owl_sum_squares(OwlTensor** ts, int n, float* out);
 
 // GGUF quantized matmul & KV-cache ops.
-OWL_API OwlTensor* owl_matmul_gguf(OwlTensor* a, OwlTensor* w, int64_t N, int64_t K, int ggml_type);
+OWL_API OwlTensor* owl_matmul_gguf(OwlTensor* a, OwlTensor* w, int64_t N, int64_t K, int ggml_type,
+                                   OwlTensor* bias);
 OWL_API int owl_rope_pos(OwlTensor* x, int heads, int head_dim, int pos0, float theta, int mode);
 OWL_API int owl_kv_cache_write(OwlTensor* k, OwlTensor* v, OwlTensor* k_cache, OwlTensor* v_cache,
                                int pos0);
 OWL_API OwlTensor* owl_attn_kv(OwlTensor* q, OwlTensor* k_cache, OwlTensor* v_cache, int heads,
                                int kv_heads, int head_dim, int pos0, float scale);
+
+// Zero-overhead C++ GGUF single-token greedy decode runner (one command buffer, 4-byte download).
+typedef struct OwlGGUFRunner OwlGGUFRunner;
+OWL_API OwlGGUFRunner* owl_gguf_runner_create(OwlContext* ctx, int n_layers, int hidden, int ffn,
+                                              int heads, int kv_heads, int head_dim, int vocab,
+                                              float eps, float theta, int rope_mode,
+                                              OwlTensor* emb_w, int emb_type,
+                                              OwlTensor* final_norm, OwlTensor* lm_head_w,
+                                              int lm_head_type);
+OWL_API void owl_gguf_runner_destroy(OwlGGUFRunner* r);
+// tensors (14): ln1, ln2, wq, bq(opt), wk, bk(opt), wv, bv(opt), wo, bo(opt),
+//               wgate, wup, wdown, k_cache, v_cache (15 tensors total).
+// types (7): tq, tk, tv, to, tgate, tup, tdown.
+OWL_API int owl_gguf_runner_set_layer(OwlGGUFRunner* r, int idx, OwlTensor* const* tensors,
+                                      const int* types);
+// Runs 1 greedy decode step for token_id at pos0; returns next token id (>=0) or -1 on error.
+OWL_API int owl_gguf_decode_greedy(OwlGGUFRunner* r, int token_id, int pos0);
+// Runs n_tokens GPU-chained greedy decode steps (zero CPU-GPU sync between tokens!).
+// Writes n_tokens generated token ids to out_ids[0..n_tokens-1]. Returns 0 on success, -1 on error.
+OWL_API int owl_gguf_decode_greedy_batch(OwlGGUFRunner* r, int first_token_id, int pos0,
+                                         int n_tokens, int* out_ids);
 
 // Vision / CNN ops (NCHW, batch=1, fp32).
 OWL_API OwlTensor* owl_conv2d(OwlTensor* x, OwlTensor* w, OwlTensor* bias, int stride, int pad,

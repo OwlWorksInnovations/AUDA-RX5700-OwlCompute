@@ -834,7 +834,7 @@ def lora_add(y: Tensor, ax: Tensor, b: Tensor, scale: float) -> Tensor:
 
 
 _lib.owl_matmul_gguf.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
-                                 ctypes.c_int64, ctypes.c_int]
+                                 ctypes.c_int64, ctypes.c_int, ctypes.c_void_p]
 _lib.owl_matmul_gguf.restype = ctypes.c_void_p
 _lib.owl_rope_pos.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                               ctypes.c_float, ctypes.c_int]
@@ -847,9 +847,11 @@ _lib.owl_attn_kv.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, 
 _lib.owl_attn_kv.restype = ctypes.c_void_p
 
 
-def matmul_gguf(a: Tensor, w: Tensor, N: int, K: int, ggml_type: int) -> Tensor:
-    """a [M, K] (fp32) @ dequant(w [N, K])^T for GGML type 0=F32, 1=F16, 8=Q8_0, 12=Q4_K, 14=Q6_K."""
-    ptr = _check_handle(_lib.owl_matmul_gguf(a._ptr, w._ptr, int(N), int(K), int(ggml_type)),
+def matmul_gguf(a: Tensor, w: Tensor, N: int, K: int, ggml_type: int,
+                bias: Optional[Tensor] = None) -> Tensor:
+    """a [M, K] (fp32) @ dequant(w [N, K])^T + optional bias for GGML 0/1/8/12/14."""
+    ptr = _check_handle(_lib.owl_matmul_gguf(a._ptr, w._ptr, int(N), int(K), int(ggml_type),
+                                             bias._ptr if bias is not None else None),
                         "matmul_gguf")
     return Tensor._from_ptr(ptr, a._ctx, (a.shape[0], int(N)), np.float32, False)
 
@@ -919,3 +921,60 @@ def concat_ch(a: Tensor, b: Tensor) -> Tensor:
     ptr = _check_handle(_lib.owl_concat_ch(a._ptr, b._ptr), "concat_ch")
     return Tensor._from_ptr(ptr, a._ctx, (a.shape[0] + b.shape[0], a.shape[1], a.shape[2]),
                             np.float32, False)
+
+
+_lib.owl_gguf_runner_create.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+]
+_lib.owl_gguf_runner_create.restype = ctypes.c_void_p
+_lib.owl_gguf_runner_destroy.argtypes = [ctypes.c_void_p]
+_lib.owl_gguf_runner_set_layer.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int),
+]
+_lib.owl_gguf_runner_set_layer.restype = ctypes.c_int
+_lib.owl_gguf_decode_greedy.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+_lib.owl_gguf_decode_greedy.restype = ctypes.c_int
+_lib.owl_gguf_decode_greedy_batch.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+]
+_lib.owl_gguf_decode_greedy_batch.restype = ctypes.c_int
+
+
+class GGUFRunner:
+    """Zero-overhead C++ single-token greedy decode engine for GGUF models."""
+
+    def __init__(self, ctx: Context, n_layers: int, hidden: int, ffn: int, heads: int,
+                 kv_heads: int, head_dim: int, vocab: int, eps: float, theta: float,
+                 rope_mode: int, emb_w: Tensor, emb_type: int, final_norm: Tensor,
+                 lm_head_w: Tensor, lm_head_type: int):
+        self._ctx = ctx
+        self._ptr = _check_handle(_lib.owl_gguf_runner_create(
+            ctx._ptr, n_layers, hidden, ffn, heads, kv_heads, head_dim, vocab,
+            float(eps), float(theta), rope_mode, emb_w._ptr, emb_type,
+            final_norm._ptr, lm_head_w._ptr, lm_head_type,
+        ), "gguf_runner_create")
+
+    def set_layer(self, idx: int, tensors: Sequence[Optional[Tensor]], types: Sequence[int]) -> None:
+        arr = (ctypes.c_void_p * 15)(*[t._ptr if t is not None else None for t in tensors])
+        tarr = (ctypes.c_int * 7)(*[int(x) for x in types])
+        _check_rc(_lib.owl_gguf_runner_set_layer(self._ptr, idx, arr, tarr), "gguf_runner_set_layer")
+
+    def decode_greedy(self, token_id: int, pos0: int) -> int:
+        nxt = _lib.owl_gguf_decode_greedy(self._ptr, int(token_id), int(pos0))
+        if nxt < 0:
+            raise OwlError(_last_error() or "gguf_decode_greedy failed")
+        return int(nxt)
+
+    def decode_greedy_batch(self, first_token_id: int, pos0: int, n_tokens: int) -> list[int]:
+        out = (ctypes.c_int * n_tokens)()
+        _check_rc(_lib.owl_gguf_decode_greedy_batch(
+            self._ptr, int(first_token_id), int(pos0), int(n_tokens), out
+        ), "gguf_decode_greedy_batch")
+        return [int(out[i]) for i in range(n_tokens)]
+
+    def __del__(self) -> None:
+        if getattr(self, "_ptr", None):
+            _lib.owl_gguf_runner_destroy(self._ptr)
+            self._ptr = None

@@ -130,16 +130,17 @@ class Context : public std::enable_shared_from_this<Context> {
   std::string profile_report() const;
 
   // Record one compute dispatch and a conservative global memory barrier.
+  // write_mask bit i indicates buffer i is written by the shader (default: all).
   void dispatch(const char* shader, const std::vector<const Buffer*>& buffers,
                 const void* push_constants, std::uint32_t push_size,
                 std::uint32_t groups_x, std::uint32_t groups_y = 1,
-                std::uint32_t groups_z = 1);
+                std::uint32_t groups_z = 1, std::uint32_t write_mask = ~0u);
 
   // Convenience overload for one or more buffers.
   void dispatch(const char* shader, std::initializer_list<const Buffer*> buffers,
                 const void* push_constants, std::uint32_t push_size,
                 std::uint32_t groups_x, std::uint32_t groups_y = 1,
-                std::uint32_t groups_z = 1);
+                std::uint32_t groups_z = 1, std::uint32_t write_mask = ~0u);
   std::uint32_t find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags properties) const;
 
  private:
@@ -191,7 +192,8 @@ class Context : public std::enable_shared_from_this<Context> {
   PipelineEntry& pipeline_entry(const char* shader, std::uint32_t binding_count);
   void dispatch_impl(const char* shader, const Buffer* const* buffers, std::size_t buffer_count,
                      const void* push_constants, std::uint32_t push_size,
-                     std::uint32_t groups_x, std::uint32_t groups_y, std::uint32_t groups_z);
+                     std::uint32_t groups_x, std::uint32_t groups_y, std::uint32_t groups_z,
+                     std::uint32_t write_mask);
   void immediate_submit(const std::function<void(VkCommandBuffer)>& record);
 
   VkInstance instance_ = VK_NULL_HANDLE;

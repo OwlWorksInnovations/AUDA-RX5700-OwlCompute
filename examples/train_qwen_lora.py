@@ -93,7 +93,7 @@ def main():
     ap.add_argument("--precision", default="fp16p")
     ap.add_argument("--pack", type=int, default=4,
                     help="sequences run together as one padded batch (1 = one at a time)")
-    ap.add_argument("--keep-mb", type=float, default=0.0,
+    ap.add_argument("--keep-mb", type=float, default=2600.0,
                     help="activation memory (MiB) for layers that skip the checkpoint recompute")
     a = ap.parse_args()
 

@@ -1,41 +1,61 @@
 #version 450
 #extension GL_KHR_shader_subgroup_clustered : require
 
-// Fast wave32 matvec / small-M matmul for FP16 row-major weights W [N, K]:
-// C[M, N] = A[M, K] (fp32) * W[N, K]^T (fp16). K must be a multiple of 8.
-// 1 wave32 per output column, 4 waves (128 threads) per workgroup.
+// Fast wave32 matvec / small-M matmul for FP16 row-major weights W [N, K],
+// 2 output columns per wave (reusing A in registers), fused optional bias.
+// Grid: (cdiv(N, 8), M, 1), local_size = (32, 4, 1).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
 layout(std430, binding = 1) readonly buffer W2 { uvec2 w2[]; };
 layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
 
 layout(push_constant) uniform Push {
     int M;
     int N;
     int K;
+    int has_bias;
 } pc;
 
 void main() {
     const int lane = int(gl_LocalInvocationID.x);  // 0..31
     const int wy = int(gl_LocalInvocationID.y);    // 0..3
-    const int col = int(gl_WorkGroupID.x) * 4 + wy;
+    const int col0 = int(gl_WorkGroupID.x) * 8 + wy * 2;
+    const int col1 = col0 + 1;
     const int row = int(gl_WorkGroupID.y);
-    if (col >= pc.N || row >= pc.M) return;
+    if (col0 >= pc.N || row >= pc.M) return;
 
     const int K4 = pc.K >> 2;
     const int a_row = row * K4;
-    const int w_row = col * K4;
+    const int w_row0 = col0 * K4;
+    const int w_row1 = col1 * K4;
+    const bool has_c1 = col1 < pc.N;
 
-    float acc = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
     for (int k4 = lane; k4 < K4; k4 += 32) {
         const vec4 av = a4[a_row + k4];
-        const uvec2 wv = w2[w_row + k4];
-        const vec2 w01 = unpackHalf2x16(wv.x);
-        const vec2 w23 = unpackHalf2x16(wv.y);
-        acc = fma(av.x, w01.x, fma(av.y, w01.y, fma(av.z, w23.x, fma(av.w, w23.y, acc))));
+        const uvec2 wv0 = w2[w_row0 + k4];
+        const vec2 w0a = unpackHalf2x16(wv0.x);
+        const vec2 w0b = unpackHalf2x16(wv0.y);
+        acc0 = fma(av.x, w0a.x, fma(av.y, w0a.y, fma(av.z, w0b.x, fma(av.w, w0b.y, acc0))));
+        if (has_c1) {
+            const uvec2 wv1 = w2[w_row1 + k4];
+            const vec2 w1a = unpackHalf2x16(wv1.x);
+            const vec2 w1b = unpackHalf2x16(wv1.y);
+            acc1 = fma(av.x, w1a.x, fma(av.y, w1a.y, fma(av.z, w1b.x, fma(av.w, w1b.y, acc1))));
+        }
     }
 
-    acc = subgroupClusteredAdd(acc, 32);
-    if (lane == 0) c[row * pc.N + col] = acc;
+    acc0 = subgroupClusteredAdd(acc0, 32);
+    acc1 = subgroupClusteredAdd(acc1, 32);
+    if (lane == 0) {
+        if (pc.has_bias != 0) {
+            acc0 += bias[col0];
+            if (has_c1) acc1 += bias[col1];
+        }
+        c[row * pc.N + col0] = acc0;
+        if (has_c1) c[row * pc.N + col1] = acc1;
+    }
 }

@@ -48,17 +48,19 @@ model = Qwen(ctx, args.model)
 print(f"  load {time.time() - t0:.1f}s")
 params = model.add_lora(rank=16, alpha=32, seed=1)
 rng = np.random.default_rng(2)
-for name, t in model.lora_named().items():  # random B so the adapters matter
+w = model.lora_arrays()  # random B so the adapters matter
+for name, a in w.items():
     if "lora_B" in name:
-        t.upload((rng.standard_normal(t.shape) * 0.01).astype(np.float32))
+        w[name] = (rng.standard_normal(a.shape) * 0.01).astype(np.float32)
+model.set_lora_arrays(w)
 
 owl_loss = model.loss_backward(full, labels, n)
 ctx.flush()
 probe = ["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",
          "base_model.model.model.layers.13.mlp.down_proj.lora_B.weight",
          "base_model.model.model.layers.27.self_attn.v_proj.lora_B.weight"]
-named = model.lora_named()
-owl_grads = {k: named[k].grad.numpy() for k in probe}
+g = model.lora_arrays(grad=True)
+owl_grads = {k: g[k] for k in probe}
 
 t0 = time.time()
 for _ in range(3):
@@ -74,7 +76,8 @@ keep_mb = 1500
 for p in params:
     p.zero_grad()
 keep_loss = model.loss_backward(full, labels, n, keep_mb=keep_mb)
-keep_grads = {k: named[k].grad.numpy() for k in probe}
+g = model.lora_arrays(grad=True)
+keep_grads = {k: g[k] for k in probe}
 t0 = time.time()
 for _ in range(3):
     for p in params:

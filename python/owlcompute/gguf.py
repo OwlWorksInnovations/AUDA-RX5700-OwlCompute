@@ -262,9 +262,7 @@ class GGUFLinear:
         self.lora_scale = float(scale)
 
     def __call__(self, x: owl.Tensor) -> owl.Tensor:
-        y = owl.matmul_gguf(x, self.w, self.N, self.K, self.ggml_type)
-        if self.bias is not None:
-            y = owl.bias_add(y, self.bias)
+        y = owl.matmul_gguf(x, self.w, self.N, self.K, self.ggml_type, self.bias)
         if self.lora_a is not None and self.lora_b is not None:
             ax = owl.matmul(x, self.lora_a, trans_b=True)
             y = owl.lora_add(y, ax, self.lora_b, self.lora_scale)
@@ -336,6 +334,28 @@ class GGUFModel:
                 GGUFLayer(ctx, gf, i, max_seq, self.kv_heads, self.head_dim)
                 for i in range(self.n_layers)
             ]
+            # Build C++ zero-overhead decode runner when embedding is Q4_K (tied or separate)
+            self._runner: Optional[owl.GGUFRunner] = None
+            self._has_lora = False
+            if self._emb_type == GGML_Q4_K:
+                emb_t = self.lm_head.w if out_name == "token_embd.weight" else ctx.tensor(
+                    (self._emb_bytes.size,), dtype=np.int8, data=self._emb_bytes.view(np.int8))
+                self._emb_q4k_gpu = emb_t
+                ffn = self.layers[0].wgate.N
+                r = owl.GGUFRunner(
+                    ctx, self.n_layers, self.hidden, ffn, self.heads, self.kv_heads,
+                    self.head_dim, self.vocab, self.eps, self.theta, self.rope_mode,
+                    emb_t, self._emb_type, self.final_norm, self.lm_head.w, self.lm_head.ggml_type,
+                )
+                for i, L in enumerate(self.layers):
+                    r.set_layer(
+                        i,
+                        [L.ln1, L.ln2, L.wq.w, L.wq.bias, L.wk.w, L.wk.bias, L.wv.w, L.wv.bias,
+                         L.wo.w, L.wo.bias, L.wgate.w, L.wup.w, L.wdown.w, L.k_cache, L.v_cache],
+                        [L.wq.ggml_type, L.wk.ggml_type, L.wv.ggml_type, L.wo.ggml_type,
+                         L.wgate.ggml_type, L.wup.ggml_type, L.wdown.ggml_type],
+                    )
+                self._runner = r
         alloc, _ = ctx.memory()
         if verbose:
             print(f"[owl-gguf] loaded {Path(gguf_path).name} ({self.arch}, {self.n_layers}L, "
@@ -390,6 +410,8 @@ class GGUFModel:
                     if ka in st and kb in st:
                         getattr(layer, attr).set_lora(self.ctx, st[ka], st[kb], sc)
                         applied += 1
+        if applied > 0:
+            self._has_lora = True
         return applied
 
     def _resolve_gguf_linear(self, base: str) -> Optional[GGUFLinear]:
@@ -458,6 +480,28 @@ class GGUFModel:
         logits = self.lm_head(h_last)
         return logits.numpy()[0]
 
+    def decode_greedy(self, token_id: int) -> int:
+        """Fast C++ single-token greedy decode step (1 command buffer, 4-byte download)."""
+        if self._runner is not None and not self._has_lora:
+            nxt = self._runner.decode_greedy(token_id, self.pos)
+            self.pos += 1
+            return nxt
+        logits = self.forward([token_id])
+        return int(np.argmax(logits))
+
+    def decode_greedy_batch(self, first_token_id: int, n_tokens: int) -> List[int]:
+        """GPU-chained greedy decode for n_tokens (zero CPU-GPU sync between tokens)."""
+        if self._runner is not None and not self._has_lora:
+            ids = self._runner.decode_greedy_batch(first_token_id, self.pos, n_tokens)
+            self.pos += n_tokens
+            return ids
+        res: List[int] = []
+        tok = first_token_id
+        for _ in range(n_tokens):
+            tok = self.decode_greedy(tok)
+            res.append(tok)
+        return res
+
     def generate(self, prompt_ids: Sequence[int], max_new_tokens: int = 128,
                  temperature: float = 0.0, top_p: float = 0.9,
                  stop_ids: Optional[Sequence[int]] = None,
@@ -472,10 +516,35 @@ class GGUFModel:
         out: List[int] = []
         t_dec0 = time.perf_counter()
         rng = np.random.default_rng()
+        use_fast_greedy = (temperature <= 0.0 and self._runner is not None and not self._has_lora)
+        nxt = int(np.argmax(logits)) if temperature <= 0.0 else -1
+
+        if use_fast_greedy and on_token is None:
+            # GPU-chained batch greedy decode (16-token chunks when checking stops, else full batch)
+            if nxt not in stops and max_new_tokens > 0:
+                out.append(nxt)
+                chunk = 16 if stops else max_new_tokens - 1
+                while len(out) < max_new_tokens:
+                    n_step = min(chunk, max_new_tokens - len(out), self.max_seq - self.pos)
+                    if n_step <= 0:
+                        break
+                    batch = self.decode_greedy_batch(nxt, n_step)
+                    stopped = False
+                    for tid in batch:
+                        if tid in stops:
+                            stopped = True
+                            break
+                        out.append(tid)
+                        nxt = tid
+                    if stopped:
+                        break
+            t_dec = time.perf_counter() - t_dec0
+            pre_tps = len(prompt_ids) / max(t_pre, 1e-9)
+            dec_tps = max(len(out) - 1, 1) / max(t_dec, 1e-9)
+            return out, pre_tps, dec_tps
+
         for _ in range(max_new_tokens):
-            if temperature <= 0.0:
-                nxt = int(np.argmax(logits))
-            else:
+            if temperature > 0.0:
                 z = (logits - np.max(logits)) / temperature
                 p = np.exp(z)
                 p /= p.sum()
@@ -493,7 +562,12 @@ class GGUFModel:
                 on_token(nxt)
             if len(out) >= max_new_tokens:
                 break
-            logits = self.forward([nxt])
+            if use_fast_greedy:
+                nxt = self.decode_greedy(nxt)
+            else:
+                logits = self.forward([nxt])
+                if temperature <= 0.0:
+                    nxt = int(np.argmax(logits))
         t_dec = time.perf_counter() - t_dec0
         pre_tps = len(prompt_ids) / max(t_pre, 1e-9)
         dec_tps = max(len(out) - 1, 1) / max(t_dec, 1e-9)

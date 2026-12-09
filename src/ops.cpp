@@ -1809,47 +1809,50 @@ float sum_squares(const std::vector<Tensor>& ts) {
 }
 
 Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_t K,
-                   int ggml_type) {
+                   int ggml_type, const Tensor* bias) {
   expect_float(a, "matmul_gguf");
   expect_2d(a, "matmul_gguf");
   const std::int64_t M = a.shape()[0];
   if (a.shape()[1] != K) fail("matmul_gguf: K mismatch");
   if (ggml_type == 0) {
-    return matmul(a, w, false, true);
+    Tensor y = matmul(a, w, false, true);
+    return bias ? bias_add(y, *bias) : y;
   }
+  struct Push {
+    int M, N, K, has_bias;
+  } pc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), bias ? 1 : 0};
+  const Buffer* bbuf = bias ? bias->buffer().get() : a.buffer().get();
   if (ggml_type == 1) {
     if (M <= 4 && (K % 4) == 0) {
       Tensor out = make_tensor(a.context_ptr(), {M, N}, DType::Float32, false);
-      struct Push {
-        int M, N, K;
-      } pc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K)};
       out.context().dispatch("matmul_f16_vec",
-                             {a.buffer().get(), w.buffer().get(), out.buffer().get()}, &pc,
-                             sizeof(pc), ceildiv(static_cast<std::uint32_t>(N), 4u),
+                             {a.buffer().get(), w.buffer().get(), out.buffer().get(), bbuf}, &pc,
+                             sizeof(pc), ceildiv(static_cast<std::uint32_t>(N), 8u),
                              static_cast<std::uint32_t>(M));
       return out;
     }
-    return matmul(a, w, false, true);
+    Tensor y = matmul(a, w, false, true);
+    return bias ? bias_add(y, *bias) : y;
   }
   const char* shader = nullptr;
+  std::uint32_t cols_per_wg = 8u;
   if (ggml_type == 8) {
     if ((K % 32) != 0) fail("matmul_gguf Q8_0 requires K % 32 == 0");
     shader = "matmul_q8_0";
   } else if (ggml_type == 12) {
     if ((K % 256) != 0) fail("matmul_gguf Q4_K requires K % 256 == 0");
     shader = "matmul_q4k";
+    cols_per_wg = 4u;
   } else if (ggml_type == 14) {
     if ((K % 256) != 0) fail("matmul_gguf Q6_K requires K % 256 == 0");
-    shader = "matmul_q6k";
+    shader = (N >= 8192 && K <= 2048) ? "matmul_q6k_wide" : "matmul_q6k";
+    cols_per_wg = 4u;
   } else {
     fail("matmul_gguf: unsupported ggml_type " + std::to_string(ggml_type));
   }
   Tensor out = make_tensor(a.context_ptr(), {M, N}, DType::Float32, false);
-  struct Push {
-    int M, N, K;
-  } pc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K)};
-  out.context().dispatch(shader, {a.buffer().get(), w.buffer().get(), out.buffer().get()}, &pc,
-                         sizeof(pc), ceildiv(static_cast<std::uint32_t>(N), 4u),
+  out.context().dispatch(shader, {a.buffer().get(), w.buffer().get(), out.buffer().get(), bbuf},
+                         &pc, sizeof(pc), ceildiv(static_cast<std::uint32_t>(N), cols_per_wg),
                          static_cast<std::uint32_t>(M));
   return out;
 }

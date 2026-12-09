@@ -84,12 +84,24 @@ set(OWL_SHADERS
   mul_scalar
   matmul_q8
   matmul_q4k
+  matmul_q4k_f16a
+  matmul_q4k_sk
+  matmul_q4k_swiglu
+  matmul_q4k_swiglu_f16a
   matmul_q6k
+  matmul_q6k_sk
+  matmul_q6k_wide
   matmul_q8_0
   matmul_f16_vec
   rope_pos
+  rope_kv_write
   kv_cache_write
   attn_kv
+  attn_kv_split
+  attn_kv_reduce
+  add_rmsnorm
+  embedding_q4k
+  argmax
   im2col
   dwconv2d
   bias_act_nchw

@@ -130,10 +130,10 @@ void adam_step(const Tensor& param, const Tensor& grad, const Tensor& m, const T
 float sum_squares(const std::vector<Tensor>& ts);
 
 // ---- GGUF quantized inference & KV-cache ops ----
-// C[M,N] = A[M,K] (fp32) * dequant(W[N,K])^T.
+// C[M,N] = A[M,K] (fp32) * dequant(W[N,K])^T + optional bias[N].
 // ggml_type: 0=F32, 1=F16, 8=Q8_0, 12=Q4_K, 14=Q6_K.
 Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_t K,
-                   int ggml_type);
+                   int ggml_type, const Tensor* bias = nullptr);
 // In-place rotary embedding at explicit starting position pos0 (mode 0=NeoX, 1=interleaved).
 void rope_pos_(const Tensor& x, int heads, int head_dim, int pos0, float theta, int mode = 0);
 // Write fp32 K, V [T, kv_heads*head_dim] into fp16 KV cache [max_seq, kv_heads*head_dim] at pos0.

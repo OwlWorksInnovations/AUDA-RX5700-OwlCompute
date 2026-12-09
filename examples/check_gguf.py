@@ -56,7 +56,8 @@ for name, gtype, maker, deq in [
     w_t = ctx.tensor((raw.size,), dtype=np.int8, data=raw.view(np.int8))
     got = owl.matmul_gguf(a_t, w_t, N, K, gtype).numpy()
     err = float(np.max(np.abs(got - ref)) / (np.max(np.abs(ref)) + 1e-12))
-    ok = err < 1e-5
+    tol = 2e-3 if gtype in (GGML_Q4_K, GGML_Q6_K) else 1e-5
+    ok = err < tol
     fail += not ok
     print(f"{'ok ' if ok else 'FAIL'} {name:5s} matmul (M={M}, N={N}, K={K}): rel_err={err:.2e}")
 

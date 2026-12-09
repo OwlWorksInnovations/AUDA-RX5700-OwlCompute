@@ -1,0 +1,86 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Split-K single-token GQA decode attention (D=128) to saturate all 36 CUs on RX 5700:
+// Grid: (S, H, 1), local_size = (32, 4, 1).
+// Writes partial unnormalized O [S, H, 128] (as vec4) and (m, l) [S, H, 2].
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Q4 { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer KC2 { uvec2 kc2[]; };
+layout(std430, binding = 2) readonly buffer VC2 { uvec2 vc2[]; };
+layout(std430, binding = 3) writeonly buffer PartO4 { vec4 po4[]; };
+layout(std430, binding = 4) writeonly buffer PartML { vec2 pml[]; };
+
+layout(push_constant) uniform Push {
+    int H;
+    int kv_heads;
+    int pos0;
+    int S;
+    float scale;
+} pc;
+
+shared float sm[4];
+shared float sl[4];
+shared vec4 so4[4][33];
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int wy = int(gl_LocalInvocationID.y);
+    const int s = int(gl_WorkGroupID.x);
+    const int h = int(gl_WorkGroupID.y);
+    if (s >= pc.S || h >= pc.H) return;
+
+    const int rep = pc.H / pc.kv_heads;
+    const int g = h / rep;
+    const int k_end = pc.pos0 + 1;
+    const int stride = pc.S * 4;
+    const float scale_log2 = pc.scale * 1.4426950408889634;
+
+    const int kv_cols4 = (pc.kv_heads * 128) >> 2;
+    const int g_off4 = g * 32;
+    const int q_base4 = h * 32;
+    const vec4 qv = q4[q_base4 + lane];
+
+    vec4 ov = vec4(0.0);
+    float m_w = -1e30;
+    float l_w = 0.0;
+
+    for (int k = s * 4 + wy; k < k_end; k += stride) {
+        const int kidx = k * kv_cols4 + g_off4 + lane;
+        const uvec2 kw = kc2[kidx];
+        const vec2 k01 = unpackHalf2x16(kw.x);
+        const vec2 k23 = unpackHalf2x16(kw.y);
+        const float dot_k = fma(qv.x, k01.x, fma(qv.y, k01.y, fma(qv.z, k23.x, qv.w * k23.y)));
+        const float score = subgroupClusteredAdd(dot_k, 32) * scale_log2;
+        const float m_new = max(m_w, score);
+        const float corr = exp2(m_w - m_new);
+        const float w = exp2(score - m_new);
+        l_w = l_w * corr + w;
+        m_w = m_new;
+        const uvec2 vw = vc2[kidx];
+        const vec4 vv = vec4(unpackHalf2x16(vw.x), unpackHalf2x16(vw.y));
+        ov = ov * corr + vv * w;
+    }
+
+    if (lane == 0) {
+        sm[wy] = m_w;
+        sl[wy] = l_w;
+    }
+    so4[wy][lane] = ov;
+    barrier();
+
+    if (wy == 0) {
+        const float m_all = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+        const float w0 = exp2(sm[0] - m_all);
+        const float w1 = exp2(sm[1] - m_all);
+        const float w2 = exp2(sm[2] - m_all);
+        const float w3 = exp2(sm[3] - m_all);
+        const float l_all = sl[0] * w0 + sl[1] * w1 + sl[2] * w2 + sl[3] * w3;
+        const vec4 o_all = so4[0][lane] * w0 + so4[1][lane] * w1 +
+                           so4[2][lane] * w2 + so4[3][lane] * w3;
+        const int out_sh = s * pc.H + h;
+        po4[out_sh * 32 + lane] = o_all;
+        if (lane == 0) pml[out_sh] = vec2(m_all, l_all);
+    }
+}

@@ -1,0 +1,98 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Fast RX 5700 wave32 Q6_K matmul/matvec (short-K / wide-N like lm_head):
+// - 16 lanes per super-block -> 2 super-blocks in parallel (b += 2, halves loop overhead!)
+// - Direct uint16_t loads + vec4 A loads + packed FP16 bit-magic
+// - 128 threads (4 waves/WG = 4 cols/WG), 0B LDS, fused optional bias.
+// Grid: (cdiv(N, 4), M, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer W16 { uint16_t w16[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int has_bias;
+} pc;
+
+uint ld32_u16(uint idx) {
+    return uint(w16[idx]) | (uint(w16[idx + 1u]) << 16);
+}
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int wy = int(gl_LocalInvocationID.y);
+    const int col = int(gl_WorkGroupID.x) * 4 + wy;
+    const int row = int(gl_WorkGroupID.y);
+    if (col >= pc.N || row >= pc.M) return;
+
+    const int nb = pc.K >> 8;
+    const int sb_lane = lane >> 4;
+    const int l16 = lane & 15;
+    const int h = l16 >> 3;
+    const int l4 = l16 & 7;
+    const int is = l4 >> 2;
+    const int sc_shift = is * 8;
+    const int a_row4 = (row * pc.K) >> 2;
+    const uint w_row = uint(col) * uint(nb) * 105u;
+    const f16vec2 k1056 = f16vec2(float16_t(-1056.0));
+
+    float acc = 0.0;
+    for (int b = sb_lane; b < nb; b += 2) {
+        const uint wb = w_row + uint(b) * 105u;
+        const float d = unpackHalf2x16(uint(w16[wb + 104u])).x;
+        const uint ql0 = ld32_u16(wb + uint(h * 32 + l4 * 2));
+        const uint ql1 = ld32_u16(wb + uint(h * 32 + 16 + l4 * 2));
+        const uint qhv = ld32_u16(wb + uint(64 + h * 16 + l4 * 2));
+
+        const uint sb = wb + uint(96 + h * 4);
+        const float sc0 = float(bitfieldExtract(int(uint(w16[sb + 0u])), sc_shift, 8));
+        const float sc2 = float(bitfieldExtract(int(uint(w16[sb + 1u])), sc_shift, 8));
+        const float sc4 = float(bitfieldExtract(int(uint(w16[sb + 2u])), sc_shift, 8));
+        const float sc6 = float(bitfieldExtract(int(uint(w16[sb + 3u])), sc_shift, 8));
+
+        const int k4 = a_row4 + (b << 6) + h * 32 + l4;
+        const vec4 a0 = a4[k4 + 0];
+        const vec4 a1 = a4[k4 + 8];
+        const vec4 a2 = a4[k4 + 16];
+        const vec4 a3 = a4[k4 + 24];
+
+        const uint q1e = ((ql0 & 0x000F000Fu) | ((qhv & 0x00030003u) << 4)) | 0x64006400u;
+        const uint q1o = (((ql0 >> 8) & 0x000F000Fu) | (((qhv >> 8) & 0x00030003u) << 4)) | 0x64006400u;
+        const uint q2e = ((ql1 & 0x000F000Fu) | (((qhv >> 2) & 0x00030003u) << 4)) | 0x64006400u;
+        const uint q2o = (((ql1 >> 8) & 0x000F000Fu) | (((qhv >> 10) & 0x00030003u) << 4)) | 0x64006400u;
+        const uint q3e = (((ql0 >> 4) & 0x000F000Fu) | (((qhv >> 4) & 0x00030003u) << 4)) | 0x64006400u;
+        const uint q3o = (((ql0 >> 12) & 0x000F000Fu) | (((qhv >> 12) & 0x00030003u) << 4)) | 0x64006400u;
+        const uint q4e = (((ql1 >> 4) & 0x000F000Fu) | (((qhv >> 6) & 0x00030003u) << 4)) | 0x64006400u;
+        const uint q4o = (((ql1 >> 12) & 0x000F000Fu) | (((qhv >> 14) & 0x00030003u) << 4)) | 0x64006400u;
+
+        const f16vec2 p0 = fma(f16vec2(a0.x, a0.z), unpackFloat2x16(q1e) + k1056,
+                               f16vec2(a0.y, a0.w) * (unpackFloat2x16(q1o) + k1056));
+        const f16vec2 p1 = fma(f16vec2(a1.x, a1.z), unpackFloat2x16(q2e) + k1056,
+                               f16vec2(a1.y, a1.w) * (unpackFloat2x16(q2o) + k1056));
+        const f16vec2 p2 = fma(f16vec2(a2.x, a2.z), unpackFloat2x16(q3e) + k1056,
+                               f16vec2(a2.y, a2.w) * (unpackFloat2x16(q3o) + k1056));
+        const f16vec2 p3 = fma(f16vec2(a3.x, a3.z), unpackFloat2x16(q4e) + k1056,
+                               f16vec2(a3.y, a3.w) * (unpackFloat2x16(q4o) + k1056));
+
+        float s = sc0 * (float(p0.x) + float(p0.y))
+                + sc2 * (float(p1.x) + float(p1.y))
+                + sc4 * (float(p2.x) + float(p2.y))
+                + sc6 * (float(p3.x) + float(p3.y));
+        acc = fma(d, s, acc);
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);
+    if (lane == 0) {
+        if (pc.has_bias != 0) acc += bias[col];
+        c[row * pc.N + col] = acc;
+    }
+}

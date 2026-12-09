@@ -1,0 +1,68 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused residual-add + RMSNorm:
+//   if (has_res) h[row, j] += res[row, j];
+//   out[row, j] = h[row, j] * rstd * gamma[j];
+// Single-pass vec4 + register caching + subgroupAdd (1 barrier).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer H4 { vec4 h4[]; };
+layout(std430, binding = 1) readonly buffer Res4 { vec4 r4[]; };
+layout(std430, binding = 2) readonly buffer Gamma4 { vec4 g4[]; };
+layout(std430, binding = 3) writeonly buffer Out4 { vec4 o4[]; };
+layout(std430, binding = 4) writeonly buffer Out16 { uvec2 o16[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;   // must be multiple of 4, <= 4096
+    float eps;
+    int has_res;
+} pc;
+
+shared float scratch[16];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols4 = uint(pc.cols) >> 2;
+    const uint base4 = row * cols4;
+
+    vec4 hv[8];
+    float s = 0.0;
+    for (uint k = 0u; k < 8u; ++k) {
+        const uint j = tid + k * 128u;
+        if (j < cols4) {
+            vec4 v = h4[base4 + j];
+            if (pc.has_res == 1) {
+                v += r4[base4 + j];
+                h4[base4 + j] = v;
+            } else if (pc.has_res == 2) {
+                v += r4[base4 + j] + r4[base4 + cols4 + j];
+                h4[base4 + j] = v;
+            } else if (pc.has_res > 2) {
+                for (int ksp = 0; ksp < pc.has_res; ++ksp) {
+                    v += r4[(row * uint(pc.has_res) + uint(ksp)) * cols4 + j];
+                }
+                h4[base4 + j] = v;
+            }
+            hv[k] = v;
+            s += dot(v, v);
+        }
+    }
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0u) scratch[gl_SubgroupID] = s;
+    barrier();
+    float total = 0.0;
+    for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) total += scratch[sg];
+    const float r = inversesqrt(total / float(pc.cols) + pc.eps);
+    for (uint k = 0u; k < 8u; ++k) {
+        const uint j = tid + k * 128u;
+        if (j < cols4) {
+            const vec4 y = hv[k] * (r * g4[j]);
+            o4[base4 + j] = y;
+            o16[base4 + j] = uvec2(packHalf2x16(vec2(y.x, y.z)), packHalf2x16(vec2(y.y, y.w)));
+        }
+    }
+}

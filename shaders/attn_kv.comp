@@ -1,31 +1,33 @@
 #version 450
 #extension GL_KHR_shader_subgroup_clustered : require
 
-// Causal GQA attention reading fp16 KV cache:
+// Fast causal GQA attention reading fp16 KV cache:
 // Q [T, H * D] fp32, KCache/VCache [max_seq, kv_heads * D] fp16 -> Out [T, H * D] fp32.
-// Query token t attends to cached keys k in [0 .. pos0 + t].
-// Workgroup (t, h): 4 wave32s (128 threads). Each wave handles k = w, w+4, ...
-// with 32 lanes splitting D (up to D = 256 via D/32 elements/lane), online softmax
-// per wave, then 1 barrier to combine the 4 waves.
+// 4 waves (128 threads) per (t, h), uvec2 (8-byte) KV loads for D=128, exp2() fast path,
+// bank-conflict-free padded LDS (4 x 132 = 2.1 KB for D=128).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
+layout(std430, binding = 0) readonly buffer Q4 { vec4 q4[]; };
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
-layout(std430, binding = 1) readonly buffer KCache { uint kc[]; };
-layout(std430, binding = 2) readonly buffer VCache { uint vc[]; };
-layout(std430, binding = 3) writeonly buffer Out { float o[]; };
+layout(std430, binding = 1) readonly buffer KC2 { uvec2 kc2[]; };
+layout(std430, binding = 1) readonly buffer KC { uint kc[]; };
+layout(std430, binding = 2) readonly buffer VC2 { uvec2 vc2[]; };
+layout(std430, binding = 2) readonly buffer VC { uint vc[]; };
+layout(std430, binding = 3) writeonly buffer O4 { vec4 o4[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
 
 layout(push_constant) uniform Push {
     int T;
     int H;
     int kv_heads;
-    int D;       // head_dim (multiple of 32, <= 256; typically 64 or 128)
+    int D;       // head_dim (64, 128, or 256)
     int pos0;
     float scale;
 } pc;
 
 shared float sm[4];
 shared float sl[4];
-shared float so[4][256];
+shared vec4 so4[4][65];  // up to D=256 (64 vec4 + 1 pad to avoid bank conflicts!)
 
 void main() {
     const int lane = int(gl_LocalInvocationID.x);  // 0..31
@@ -37,23 +39,68 @@ void main() {
     const int rep = pc.H / pc.kv_heads;
     const int g = h / rep;
     const int D = pc.D;
+    const int k_end = pc.pos0 + t + 1;
+    const float scale_log2 = pc.scale * 1.4426950408889634;
+
+    if (D == 128) {
+        // Fast path for D=128 (Qwen2.5 / Llama-3): 1 vec4 Q + 1 uvec2 KV per lane!
+        const int kv_cols4 = (pc.kv_heads * 128) >> 2;
+        const int g_off4 = g * 32;
+        const int q_base4 = (t * pc.H + h) * 32;
+        const vec4 qv = q4[q_base4 + lane];
+        vec4 ov = vec4(0.0);
+        float m_w = -1e30;
+        float l_w = 0.0;
+
+        for (int k = wy; k < k_end; k += 4) {
+            const int kidx = k * kv_cols4 + g_off4 + lane;
+            const uvec2 kw = kc2[kidx];
+            const vec2 k01 = unpackHalf2x16(kw.x);
+            const vec2 k23 = unpackHalf2x16(kw.y);
+            const float dot_k = fma(qv.x, k01.x, fma(qv.y, k01.y, fma(qv.z, k23.x, qv.w * k23.y)));
+            const float score = subgroupClusteredAdd(dot_k, 32) * scale_log2;
+            const float m_new = max(m_w, score);
+            const float corr = exp2(m_w - m_new);
+            const float w = exp2(score - m_new);
+            l_w = l_w * corr + w;
+            m_w = m_new;
+            const uvec2 vw = vc2[kidx];
+            const vec4 vv = vec4(unpackHalf2x16(vw.x), unpackHalf2x16(vw.y));
+            ov = ov * corr + vv * w;
+        }
+
+        if (lane == 0) {
+            sm[wy] = m_w;
+            sl[wy] = l_w;
+        }
+        so4[wy][lane] = ov;
+        barrier();
+
+        if (wy == 0) {
+            const float m_all = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+            const float w0 = exp2(sm[0] - m_all);
+            const float w1 = exp2(sm[1] - m_all);
+            const float w2 = exp2(sm[2] - m_all);
+            const float w3 = exp2(sm[3] - m_all);
+            const float inv_l = 1.0 / (sl[0] * w0 + sl[1] * w1 + sl[2] * w2 + sl[3] * w3);
+            o4[q_base4 + lane] = (so4[0][lane] * w0 + so4[1][lane] * w1 +
+                                  so4[2][lane] * w2 + so4[3][lane] * w3) * inv_l;
+        }
+        return;
+    }
+
+    // General path (D=64 or D=256)
     const int kv_cols2 = (pc.kv_heads * D) >> 1;
     const int g_off2 = (g * D) >> 1;
     const int q_base = (t * pc.H + h) * D;
-    const int k_end = pc.pos0 + t + 1;
-
-    // Each lane holds up to 4 pairs (8 floats = D/32 for D <= 256).
-    const int npairs = D >> 6;  // D / 64 (1 for D=64, 2 for D=128, 4 for D=256)
-    vec2 qv[4];
-    vec2 ov[4];
+    const int npairs = D >> 6;
+    vec2 qv[4], ov[4];
     for (int p = 0; p < npairs; ++p) {
         const int d = (p * 32 + lane) * 2;
         qv[p] = vec2(q[q_base + d], q[q_base + d + 1]);
         ov[p] = vec2(0.0);
     }
-
-    float m_w = -1e30;
-    float l_w = 0.0;
+    float m_w = -1e30, l_w = 0.0;
     for (int k = wy; k < k_end; k += 4) {
         const int kbase2 = k * kv_cols2 + g_off2;
         float dot_k = 0.0;
@@ -61,10 +108,10 @@ void main() {
             const vec2 kv = unpackHalf2x16(kc[kbase2 + p * 32 + lane]);
             dot_k = fma(qv[p].x, kv.x, fma(qv[p].y, kv.y, dot_k));
         }
-        const float score = subgroupClusteredAdd(dot_k, 32) * pc.scale;
+        const float score = subgroupClusteredAdd(dot_k, 32) * scale_log2;
         const float m_new = max(m_w, score);
-        const float corr = exp(m_w - m_new);
-        const float w = exp(score - m_new);
+        const float corr = exp2(m_w - m_new);
+        const float w = exp2(score - m_new);
         l_w = l_w * corr + w;
         m_w = m_new;
         for (int p = 0; p < npairs; ++p) {
@@ -72,29 +119,28 @@ void main() {
             ov[p] = ov[p] * corr + vv * w;
         }
     }
-
-    if (lane == 0) {
-        sm[wy] = m_w;
-        sl[wy] = l_w;
-    }
+    if (lane == 0) { sm[wy] = m_w; sl[wy] = l_w; }
     for (int p = 0; p < npairs; ++p) {
-        const int d = (p * 32 + lane) * 2;
-        so[wy][d] = ov[p].x;
-        so[wy][d + 1] = ov[p].y;
+        const int d2 = p * 32 + lane;
+        if ((d2 & 1) == 0) so4[wy][d2 >> 1].xy = ov[p];
+        else so4[wy][d2 >> 1].zw = ov[p];
     }
     barrier();
-
     if (wy == 0) {
-        float m_all = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
-        float w0 = exp(sm[0] - m_all);
-        float w1 = exp(sm[1] - m_all);
-        float w2 = exp(sm[2] - m_all);
-        float w3 = exp(sm[3] - m_all);
-        float inv_l = 1.0 / (sl[0] * w0 + sl[1] * w1 + sl[2] * w2 + sl[3] * w3);
+        const float m_all = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+        const float w0 = exp2(sm[0] - m_all), w1 = exp2(sm[1] - m_all);
+        const float w2 = exp2(sm[2] - m_all), w3 = exp2(sm[3] - m_all);
+        const float inv_l = 1.0 / (sl[0] * w0 + sl[1] * w1 + sl[2] * w2 + sl[3] * w3);
         for (int p = 0; p < npairs; ++p) {
             const int d = (p * 32 + lane) * 2;
-            o[q_base + d] = (so[0][d] * w0 + so[1][d] * w1 + so[2][d] * w2 + so[3][d] * w3) * inv_l;
-            o[q_base + d + 1] = (so[0][d + 1] * w0 + so[1][d + 1] * w1 + so[2][d + 1] * w2 + so[3][d + 1] * w3) * inv_l;
+            const int d2 = p * 32 + lane;
+            vec2 r = ((d2 & 1) == 0)
+                ? (so4[0][d2 >> 1].xy * w0 + so4[1][d2 >> 1].xy * w1 +
+                   so4[2][d2 >> 1].xy * w2 + so4[3][d2 >> 1].xy * w3)
+                : (so4[0][d2 >> 1].zw * w0 + so4[1][d2 >> 1].zw * w1 +
+                   so4[2][d2 >> 1].zw * w2 + so4[3][d2 >> 1].zw * w3);
+            o[q_base + d] = r.x * inv_l;
+            o[q_base + d + 1] = r.y * inv_l;
         }
     }
 }

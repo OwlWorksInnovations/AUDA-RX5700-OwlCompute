@@ -1,0 +1,82 @@
+#version 450
+
+// Fused single-token RoPE(Q) + RoPE(K) + fp16 KV-cache write(K, V) in ONE dispatch!
+// Eliminates 2 dispatches + 2 pipeline barriers per layer (56 barriers/token on 28L).
+// Grid: (cdiv((H + kv_heads) * (dim / 2), 256), 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) writeonly buffer KCache { uint kc[]; };
+layout(std430, binding = 4) writeonly buffer VCache { uint vc[]; };
+
+layout(push_constant) uniform Push {
+    int H;
+    int kv_heads;
+    int dim;
+    int pos0;
+    float theta;
+    int mode;
+} pc;
+
+void main() {
+    const int half_dim = pc.dim >> 1;
+    const int idx = int(gl_GlobalInvocationID.x);
+    const int total = (pc.H + pc.kv_heads) * half_dim;
+    if (idx >= total) return;
+
+    const int i = idx % half_dim;
+    const int h = idx / half_dim;
+    const float inv_freq = 1.0 / pow(pc.theta, float(2 * i) / float(pc.dim));
+    const float angle = float(pc.pos0) * inv_freq;
+    const float c = cos(angle);
+    const float s = sin(angle);
+
+    if (h < pc.H) {
+        const int base = h * pc.dim;
+        if (pc.mode == 0) {
+            const float x1 = q[base + i];
+            const float x2 = q[base + i + half_dim];
+            q[base + i] = x1 * c - x2 * s;
+            q[base + i + half_dim] = x2 * c + x1 * s;
+        } else {
+            const float x1 = q[base + 2 * i];
+            const float x2 = q[base + 2 * i + 1];
+            q[base + 2 * i] = x1 * c - x2 * s;
+            q[base + 2 * i + 1] = x2 * c + x1 * s;
+        }
+    } else {
+        const int kh = h - pc.H;
+        const int base = kh * pc.dim;
+        const int dst_row = pc.pos0 * ((pc.kv_heads * pc.dim) >> 1) + (base >> 1);
+        // For mode == 0 (NeoX): i in 0..half_dim-1 rotates (i, i+half_dim); write pairs when i is even!
+        // Simpler: handle pairs (2*i2, 2*i2+1) for K/V cache writes so every uint write is exact!
+        // Wait: half_dim threads per head = 64 threads for dim=128 -> each thread writes 1 pair of K and 1 pair of V!
+        const int pair = i;  // 0..half_dim-1: covers pairs (2*pair, 2*pair+1) of K and V!
+        if (pc.mode == 0) {
+            // pair in 0..31 -> low half (2*pair, 2*pair+1) paired with (+half_dim);
+            // pair in 32..63 -> high half!
+            const int d0 = pair * 2;
+            const int d1 = d0 + 1;
+            const bool is_hi = d0 >= half_dim;
+            const int i0 = is_hi ? (d0 - half_dim) : d0;
+            const int i1 = i0 + 1;
+            const float a0 = float(pc.pos0) / pow(pc.theta, float(2 * i0) / float(pc.dim));
+            const float a1 = float(pc.pos0) / pow(pc.theta, float(2 * i1) / float(pc.dim));
+            const float c0 = cos(a0), s0 = sin(a0);
+            const float c1 = cos(a1), s1 = sin(a1);
+            const float k0a = k[base + i0], k0b = k[base + i0 + half_dim];
+            const float k1a = k[base + i1], k1b = k[base + i1 + half_dim];
+            const float rk0 = is_hi ? (k0b * c0 + k0a * s0) : (k0a * c0 - k0b * s0);
+            const float rk1 = is_hi ? (k1b * c1 + k1a * s1) : (k1a * c1 - k1b * s1);
+            kc[dst_row + pair] = packHalf2x16(vec2(rk0, rk1));
+            vc[dst_row + pair] = packHalf2x16(vec2(v[base + d0], v[base + d1]));
+        } else {
+            const float x1 = k[base + 2 * i];
+            const float x2 = k[base + 2 * i + 1];
+            kc[dst_row + i] = packHalf2x16(vec2(x1 * c - x2 * s, x2 * c + x1 * s));
+            vc[dst_row + i] = packHalf2x16(vec2(v[base + 2 * i], v[base + 2 * i + 1]));
+        }
+    }
+}

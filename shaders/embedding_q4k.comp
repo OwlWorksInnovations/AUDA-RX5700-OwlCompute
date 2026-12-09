@@ -1,0 +1,56 @@
+#version 450
+
+// GPU embedding lookup for Q4_K quantized token_embd.weight [vocab, H]:
+// Takes single token id (in push constant) and writes H floats to Out [1, H].
+// Grid: (H / 256, 1, 1), local_size = (256, 1, 1) -> 1 thread per element in super-block.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 1) writeonly buffer Out { float o[]; };
+layout(std430, binding = 2) readonly buffer TokBuf { int tok_buf[]; };
+
+layout(push_constant) uniform Push {
+    int token_id;
+    int H;
+    int tok_slot;  // >= 0: read token_id from tok_buf[tok_slot]; < 0: use pc.token_id
+} pc;
+
+uint get_byte(uvec4 hdr, int idx) {
+    const int wi = idx >> 2;
+    const uint word = wi == 0 ? hdr.y : (wi == 1 ? hdr.z : hdr.w);
+    return (word >> ((idx & 3) * 8)) & 0xFFu;
+}
+
+void main() {
+    const int b = int(gl_WorkGroupID.x);
+    const int l = int(gl_LocalInvocationID.x);  // 0..255
+    const int nb = pc.H >> 8;
+    if (b >= nb) return;
+
+    const int tid_tok = (pc.tok_slot >= 0) ? tok_buf[pc.tok_slot] : pc.token_id;
+    const int wb4 = (tid_tok * nb + b) * 9;
+    const uvec4 hdr = w4[wb4];
+    const vec2 dm = unpackHalf2x16(hdr.x);
+
+    const int ch = l >> 6;         // 0..3 (which 64-element chunk)
+    const int in_ch = l & 63;      // 0..63
+    const int is_hi = in_ch >> 5;  // 0 for 0..31 (low nibble), 1 for 32..63 (high nibble)
+    const int byte_in_ch = in_ch & 31;
+    const int j = ch * 2 + is_hi;
+
+    uint sc, m;
+    if (j < 4) {
+        sc = get_byte(hdr, j) & 63u;
+        m  = get_byte(hdr, j + 4) & 63u;
+    } else {
+        sc = (get_byte(hdr, j + 4) & 15u) | ((get_byte(hdr, j - 4) >> 6) << 4);
+        m  = (get_byte(hdr, j + 4) >> 4)  | ((get_byte(hdr, j) >> 6) << 4);
+    }
+
+    const int byte_off = ch * 32 + byte_in_ch;
+    const uvec4 qv = w4[wb4 + 1 + (byte_off >> 4)];
+    const uint word = qv[(byte_off >> 2) & 3];
+    const uint qb = (word >> ((byte_off & 3) * 8)) & 0xFFu;
+    const float q = float(is_hi == 0 ? (qb & 0xFu) : (qb >> 4));
+    o[(b << 8) + l] = fma(dm.x * float(sc), q, -dm.y * float(m));
+}

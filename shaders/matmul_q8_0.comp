@@ -1,45 +1,71 @@
 #version 450
-#extension GL_EXT_shader_8bit_storage : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_clustered : require
 
-// C[M, N] = A[M, K] * dequant(W_q8_0[N, K])^T
-// GGML Q8_0: 32 elements per block = 34 bytes:
-//   [0..1]:  f16 d
-//   [2..33]: int8_t qs[32]
-// 1 wave32 per output column, 4 waves (128 threads) per workgroup.
+// Fast RX 5700 wave32 Q8_0 matmul/matvec using 16-bit loads, 2 cols/wave, fused bias.
+// GGML Q8_0: 32 elements = 34 bytes = 17 uint16 words per block.
+// Grid: (cdiv(N, 8), M, 1), local_size = (32, 4, 1).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer A { float a[]; };
-layout(std430, binding = 1) readonly buffer W { uint8_t w[]; };
+layout(std430, binding = 0) readonly buffer A2 { vec2 a2[]; };
+layout(std430, binding = 1) readonly buffer W16 { uint16_t w16[]; };
 layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
 
 layout(push_constant) uniform Push {
     int M;
     int N;
     int K;
+    int has_bias;
 } pc;
 
 void main() {
     const int lane = int(gl_LocalInvocationID.x);  // 0..31
     const int wy = int(gl_LocalInvocationID.y);    // 0..3
-    const int col = int(gl_WorkGroupID.x) * 4 + wy;
+    const int col0 = int(gl_WorkGroupID.x) * 8 + wy * 2;
+    const int col1 = col0 + 1;
     const int row = int(gl_WorkGroupID.y);
-    if (col >= pc.N || row >= pc.M) return;
+    if (col0 >= pc.N || row >= pc.M) return;
 
     const int nb = pc.K >> 5;  // K / 32
-    const int a_row = row * pc.K;
-    const int w_row = col * nb * 34;
+    const int b_off = lane >> 4;   // 0..1 (2 blocks in parallel per wave)
+    const int l2 = lane & 15;      // 0..15 (2 elements per lane)
+    const int a_row2 = (row * pc.K) >> 1;
+    const int w_row0 = col0 * nb * 17;
+    const int w_row1 = col1 * nb * 17;
+    const bool has_c1 = col1 < pc.N;
 
-    float acc = 0.0;
-    for (int b = 0; b < nb; ++b) {
-        const int wb = w_row + b * 34;
-        const uint d_bits = uint(w[wb]) | (uint(w[wb + 1]) << 8);
-        const float d = unpackHalf2x16(d_bits).x;
-        const float q = float(int8_t(w[wb + 2 + lane]));
-        acc = fma(a[a_row + (b << 5) + lane], d * q, acc);
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (int b = b_off; b < nb; b += 2) {
+        const vec2 av = a2[a_row2 + (b << 4) + l2];
+        {
+            const int wb = w_row0 + b * 17;
+            const float d = unpackHalf2x16(uint(w16[wb])).x;
+            const int qw = int(w16[wb + 1 + l2]);
+            const float q0 = float(bitfieldExtract(qw, 0, 8));
+            const float q1 = float(bitfieldExtract(qw, 8, 8));
+            acc0 = fma(d, fma(av.x, q0, av.y * q1), acc0);
+        }
+        if (has_c1) {
+            const int wb = w_row1 + b * 17;
+            const float d = unpackHalf2x16(uint(w16[wb])).x;
+            const int qw = int(w16[wb + 1 + l2]);
+            const float q0 = float(bitfieldExtract(qw, 0, 8));
+            const float q1 = float(bitfieldExtract(qw, 8, 8));
+            acc1 = fma(d, fma(av.x, q0, av.y * q1), acc1);
+        }
     }
 
-    acc = subgroupClusteredAdd(acc, 32);
-    if (lane == 0) c[row * pc.N + col] = acc;
+    acc0 = subgroupClusteredAdd(acc0, 32);
+    acc1 = subgroupClusteredAdd(acc1, 32);
+    if (lane == 0) {
+        if (pc.has_bias != 0) {
+            acc0 += bias[col0];
+            if (has_c1) acc1 += bias[col1];
+        }
+        c[row * pc.N + col0] = acc0;
+        if (has_c1) c[row * pc.N + col1] = acc1;
+    }
 }

@@ -1,0 +1,62 @@
+#version 450
+
+// Two-pass GPU argmax over float x[n]:
+// Pass 0 (stage == 0): 256 workgroups reduce x[0..n) into part_val[256], part_idx[256].
+// Pass 1 (stage == 1): 1 workgroup reduces part_val[256] into out_idx[0].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer PVal { float pval[]; };
+layout(std430, binding = 2) buffer PIdx { int pidx[]; };
+layout(std430, binding = 3) writeonly buffer OutIds { int out_ids[]; };
+
+layout(push_constant) uniform Push {
+    int n;
+    int stage;
+    int out_slot;  // >= 0: also write stage-1 winner to out_ids[out_slot]
+} pc;
+
+shared float sval[256];
+shared int sidx[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wid = gl_WorkGroupID.x;
+    float best_v = -3.402823466e+38;
+    int best_i = 0;
+
+    if (pc.stage == 0) {
+        for (uint i = wid * 256u + tid; i < uint(pc.n); i += 256u * 256u) {
+            const float v = x[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = int(i);
+            }
+        }
+    } else {
+        best_v = pval[tid];
+        best_i = pidx[tid];
+    }
+
+    sval[tid] = best_v;
+    sidx[tid] = best_i;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (sval[tid + s] > sval[tid]) {
+                sval[tid] = sval[tid + s];
+                sidx[tid] = sidx[tid + s];
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        if (pc.stage == 0) {
+            pval[wid] = sval[0];
+            pidx[wid] = sidx[0];
+        } else {
+            pidx[0] = sidx[0];
+            if (pc.out_slot >= 0) out_ids[pc.out_slot] = sidx[0];
+        }
+    }
+}
