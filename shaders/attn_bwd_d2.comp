@@ -1,0 +1,42 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Flash attention backward prologue for attn_bwd_qs: D[h, r] = gs * sum_d
+// dO[r, h*128+d] * O[r, h*128+d] (dO fp32, O fp16, both [M, H*128]; D is
+// [H, M]) and the scaled fp16 copy dO16 = gs * dO. 16 lanes per (row, head),
+// 8 dims each.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DO { vec4 do4[]; };
+layout(std430, binding = 1) readonly buffer O { uvec4 o4[]; };
+layout(std430, binding = 2) writeonly buffer Dv { float dval[]; };
+layout(std430, binding = 3) writeonly buffer DO16 { uvec4 d16[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int H;
+    float gs;
+} pc;
+
+void main() {
+    const int gid = int(gl_GlobalInvocationID.x);
+    const int pair = gid >> 4;
+    const int lane = gid & 15;
+    const bool live = pair < pc.M * pc.H;
+    float s = 0.0;
+    int row = 0, h = 0;
+    if (live) {
+        row = pair / pc.H;
+        h = pair - row * pc.H;
+        const int base = row * pc.H * 128 + h * 128 + lane * 8;
+        const vec4 d0 = do4[base >> 2] * pc.gs;
+        const vec4 d1 = do4[(base >> 2) + 1] * pc.gs;
+        const uvec4 w = o4[base >> 3];
+        s = dot(d0, vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y))) +
+            dot(d1, vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w)));
+        d16[base >> 3] = uvec4(packHalf2x16(d0.xy), packHalf2x16(d0.zw), packHalf2x16(d1.xy),
+                               packHalf2x16(d1.zw));
+    }
+    s = subgroupClusteredAdd(s, 16);
+    if (live && lane == 0) dval[h * pc.M + row] = s;
+}

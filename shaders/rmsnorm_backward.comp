@@ -1,0 +1,39 @@
+#version 450
+
+// RMSNorm input gradient (gamma frozen):
+// g = dy * gamma, xh = x * rstd, dx = rstd * (g - xh * mean(g * xh)).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(std430, binding = 2) readonly buffer Rstd { float rstd[]; };
+layout(std430, binding = 3) readonly buffer DY { float dy[]; };
+layout(std430, binding = 4) writeonly buffer DX { float dx[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+} pc;
+
+shared float scratch[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols = uint(pc.cols);
+    const uint base = row * cols;
+    const float r = rstd[row];
+    float s = 0.0;
+    for (uint j = tid; j < cols; j += 256u) s += dy[base + j] * gamma[j] * x[base + j] * r;
+    scratch[tid] = s;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        barrier();
+    }
+    const float m = scratch[0] / float(cols);
+    for (uint j = tid; j < cols; j += 256u) {
+        dx[base + j] = r * (dy[base + j] * gamma[j] - x[base + j] * r * m);
+    }
+}

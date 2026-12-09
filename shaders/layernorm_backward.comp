@@ -1,0 +1,54 @@
+#version 450
+
+// Backward for row-wise layer normalisation.
+// dy, dx: [rows, cols]; xhat: [rows, cols]; rstd: [rows]; gamma: [cols].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DY { float dy[]; };
+layout(std430, binding = 1) readonly buffer XHat { float xhat[]; };
+layout(std430, binding = 2) readonly buffer Rstd { float rstd[]; };
+layout(std430, binding = 3) readonly buffer Gamma { float gamma[]; };
+layout(std430, binding = 4) writeonly buffer DX { float dx[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+} pc;
+
+shared float sum1[256];
+shared float sum2[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols = uint(pc.cols);
+    const uint base = row * cols;
+
+    float a = 0.0;
+    float b = 0.0;
+    for (uint j = tid; j < cols; j += 256u) {
+        const float dxh = dy[base + j] * gamma[j];
+        a += dxh;
+        b += dxh * xhat[base + j];
+    }
+    sum1[tid] = a;
+    sum2[tid] = b;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sum1[tid] += sum1[tid + stride];
+            sum2[tid] += sum2[tid + stride];
+        }
+        barrier();
+    }
+    const float inv_cols = 1.0 / float(cols);
+    const float s1 = sum1[0] * inv_cols;
+    const float s2 = sum2[0] * inv_cols;
+    const float rstd_v = rstd[row];
+
+    for (uint j = tid; j < cols; j += 256u) {
+        const float dxh = dy[base + j] * gamma[j];
+        dx[base + j] = rstd_v * (dxh - s1 - xhat[base + j] * s2);
+    }
+}

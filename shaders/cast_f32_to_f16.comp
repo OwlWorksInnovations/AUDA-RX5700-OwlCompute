@@ -1,0 +1,35 @@
+#version 450
+
+// Convert four float32 values per thread into two packed half2 words (16B read, 8B write).
+// in: float32[n]; out: uint32[(n+1)/2]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
+layout(std430, binding = 1) writeonly buffer Y { uint y[]; };
+layout(std430, binding = 1) writeonly buffer Y2 { uvec2 y2[]; };
+
+layout(push_constant) uniform Push {
+    int n;
+    float scale;
+} pc;
+
+void main() {
+    const uint i4 = gl_GlobalInvocationID.x;
+    const uint base = i4 * 4u;
+    const uint n = uint(pc.n);
+    if (base >= n) return;
+    if (base + 4u <= n) {
+        const vec4 v = x4[i4] * pc.scale;
+        y2[i4] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    } else {
+        const uint w0 = i4 * 2u;
+        const float a = x[base] * pc.scale;
+        const float b = (base + 1u < n) ? x[base + 1u] * pc.scale : 0.0;
+        y[w0] = packHalf2x16(vec2(a, b));
+        if (base + 2u < n) {
+            const float c = x[base + 2u] * pc.scale;
+            y[w0 + 1u] = packHalf2x16(vec2(c, 0.0));
+        }
+    }
+}

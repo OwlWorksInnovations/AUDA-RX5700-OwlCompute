@@ -1,0 +1,156 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Fast packed-fp16 GEMM for small-M shapes (e.g. LM head M ~ 129..176):
+// 32x64 tile, 128 threads (16x8), 4x4 outputs/thread, k-paired v_pk_fmac_f16,
+// double-buffered 12 KB LDS, compile-time TRANSB, optional split-K along Z.
+// Host guarantees: K % 32 == 0, N % 64 == 0, transA == 0, ksplit % 32 == 0.
+#ifndef TRANSB
+#define TRANSB 1
+#endif
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { uvec4 a8[]; };
+layout(std430, binding = 1) readonly buffer B { uvec4 b8[]; };
+layout(std430, binding = 1) readonly buffer B2 { uvec2 b4[]; };
+layout(std430, binding = 2) writeonly buffer C { vec4 c4[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int transA;
+    int transB;
+    float alpha;
+    int strideA;
+    int strideB;
+    int strideC;
+    int ksplit;
+} pc;
+
+const int BM = 32;
+const int BN = 64;
+const int BK = 32;
+const int KP = BK / 2;
+
+shared uvec4 tile_a[2][KP][BM / 4];
+shared uvec4 tile_b[2][KP][BN / 4];
+
+void mma(inout uint part[4][4], uvec4 a0, uvec4 b) {
+    f16vec2 av[4];
+    f16vec2 bv[4];
+    [[unroll]] for (int q = 0; q < 4; ++q) {
+        av[q] = unpackFloat2x16(a0[q]);
+        bv[q] = unpackFloat2x16(b[q]);
+    }
+    [[unroll]] for (int i = 0; i < 4; ++i)
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            part[i][j] = packFloat2x16(fma(av[i], bv[j], unpackFloat2x16(part[i][j])));
+}
+
+void main() {
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int tid = ty * 16 + tx;
+    const int br = int(gl_WorkGroupID.y) * BM;
+    const int bc = int(gl_WorkGroupID.x) * BN;
+    const int gz = int(gl_WorkGroupID.z);
+    const bool b_kc = TRANSB != 0;
+    const int nz = min(pc.K, 0);
+
+    const int k0 = pc.ksplit > 0 ? gz * pc.ksplit : 0;
+    const int k1 = pc.ksplit > 0 ? min(k0 + pc.ksplit, pc.K) : pc.K;
+    const int ns = (k1 - k0) / BK;
+    if (ns <= 0) return;
+
+    const int ar = tid >> 2;  // 0..31
+    const int aq = tid & 3;   // 0..3
+    int pa = (min(br + ar, pc.M - 1) * pc.K + k0 + 8 * aq) >> 3;
+    const int bn = tid >> 2;  // 0..31
+    const int kb = tid >> 4;  // 0..7
+    const int bq = tid & 15;  // 0..15
+    const int rb = pc.N >> 2; // uvec2 per row of B [K,N]
+    int pb0 = b_kc ? ((bc + bn) * pc.K + k0 + 8 * aq) >> 3
+                   : ((k0 + 2 * kb) * pc.N + bc + 4 * bq) >> 2;
+    int pb1 = b_kc ? ((bc + 32 + bn) * pc.K + k0 + 8 * aq) >> 3
+                   : pb0 + 16 * rb;
+    const int sb = b_kc ? BK / 8 : 32 * rb;
+
+    vec4 acc[4];
+    [[unroll]] for (int i = 0; i < 4; ++i) acc[i] = vec4(0.0);
+
+    uvec4 wa = a8[pa];
+    uvec4 wb0 = b_kc ? b8[pb0] : uvec4(b4[pb0], b4[pb0 + rb]);
+    uvec4 wb1 = b_kc ? b8[pb1] : uvec4(b4[pb1], b4[pb1 + rb]);
+    int buf = 0;
+    for (int s = 0; s <= ns; ++s) {
+        {
+            const int sbuf = s == 0 ? 0 : buf ^ 1;
+            if (s > 0 && s == ns) break;
+            [[unroll]] for (int q = 0; q < 4; ++q) {
+                tile_a[sbuf][4 * aq + q][ar >> 2][ar & 3] = wa[q];
+            }
+            if (b_kc) {
+                [[unroll]] for (int q = 0; q < 4; ++q) {
+                    tile_b[sbuf][4 * aq + q][bn >> 2][bn & 3] = wb0[q];
+                    tile_b[sbuf][4 * aq + q][8 + (bn >> 2)][bn & 3] = wb1[q];
+                }
+            } else {
+                uvec4 w0, w1;
+                w0.x = (wb0.x & 0xFFFFu) | (wb0.z << 16);
+                w0.y = (wb0.x >> 16) | (wb0.z & 0xFFFF0000u);
+                w0.z = (wb0.y & 0xFFFFu) | (wb0.w << 16);
+                w0.w = (wb0.y >> 16) | (wb0.w & 0xFFFF0000u);
+                w1.x = (wb1.x & 0xFFFFu) | (wb1.z << 16);
+                w1.y = (wb1.x >> 16) | (wb1.z & 0xFFFF0000u);
+                w1.z = (wb1.y & 0xFFFFu) | (wb1.w << 16);
+                w1.w = (wb1.y >> 16) | (wb1.w & 0xFFFF0000u);
+                tile_b[sbuf][kb][bq] = w0;
+                tile_b[sbuf][kb + 8][bq] = w1;
+            }
+            barrier();
+            buf = sbuf;
+        }
+        if (s + 1 < ns) {
+            pa += BK / 8;
+            pb0 += sb;
+            pb1 += sb;
+            wa = a8[pa];
+            wb0 = b_kc ? b8[pb0] : uvec4(b4[pb0], b4[pb0 + rb]);
+            wb1 = b_kc ? b8[pb1] : uvec4(b4[pb1], b4[pb1 + rb]);
+        }
+        uint part[4][4];
+        [[unroll]] for (int i = 0; i < 4; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j) part[i][j] = 0u;
+        for (int kq = 0; kq < 2 + nz; ++kq) {
+            uvec4 ra0 = tile_a[buf][kq * 8][ty];
+            uvec4 rb0 = tile_b[buf][kq * 8][tx];
+            [[unroll]] for (int ku = 0; ku < 8; ++ku) {
+                const int kp = kq * 8 + ku;
+                uvec4 na0 = ra0, nb0 = rb0;
+                if (ku < 7) {
+                    na0 = tile_a[buf][kp + 1][ty];
+                    nb0 = tile_b[buf][kp + 1][tx];
+                }
+                mma(part, ra0, rb0);
+                ra0 = na0;
+                rb0 = nb0;
+            }
+        }
+        [[unroll]] for (int i = 0; i < 4; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const vec2 p = vec2(unpackFloat2x16(part[i][j]));
+                acc[i][j] += p.x + p.y;
+            }
+    }
+
+    const int c0 = bc + tx * 4;
+    const int zoff = pc.ksplit > 0 ? gz * pc.strideC : 0;
+    for (int i = 0; i < 4; ++i) {
+        const int row = br + ty * 4 + i;
+        if (row >= pc.M) continue;
+        c4[(zoff + row * pc.N + c0) >> 2] = acc[i] * pc.alpha;
+    }
+}

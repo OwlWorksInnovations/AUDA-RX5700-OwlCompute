@@ -1,0 +1,290 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Packed fp16 GEMM for the fused Qwen layer: 128x64 tile, 256 threads with
+// 8x4 outputs each, k-paired f16vec2 FMAs (v_pk_fmac_f16) with fp16 partials
+// folded to fp32 every BK = 32:
+//   V[m,n] = alpha * (A op(B))[m,n] + bias[n] + lscale * sum_r X[m, xoff(n) + r] * L(n, r)
+// A [M,K] fp16 row-major; op(B) = B^T for B [N,K] (transB) or B [K,N].
+// Host guarantees: K % 32 == 0, N % 64 == 0 (no bounds checks on k or n;
+// rows past M are clamped on load and skipped on store), R % 4 == 0, ldx,
+// ls_n * ls_r and the X / L / bias / C / res bases 16-byte aligned, and
+// ls_n == 1 or ls_r == 1.
+// L(n, r) = l[n * ls_n + r * ls_r]. Low-rank input column groups:
+//   lmode 0: every column uses X[:, 0..R)
+//   lmode 1: concatenated projections, group g = (n >= seg1) + (n >= seg2),
+//            X[:, R*g .. R*g+R) (q/k/v; segment starts are 64-aligned)
+//   lmode 2: interleaved pairs, group g = n & 1 (gate/up rows interleaved)
+// Epilogue (compile-time EPI):
+//   EPI 0: C[m,n] = V + (has_res ? res[m,n] : 0)                (fp32 out)
+//   EPI 1: columns are interleaved (gate, up) pairs:
+//          F[m, n/2] = silu(V[m,n]) * V[m,n+1] for even n         (fp16 out)
+//          and, when store_gu, G[m,n] = V[m,n]                      (fp16 out)
+//   EPI 2: V is d(silu(g) u) for F = N columns; reads (g,u) from G [M, 2N]
+//          and writes oscale * (dg, du) interleaved to D [M, 2N]   (fp16 out)
+// Shared memory holds k-pair words (k, k+1 halves of one row / column),
+// tile_a[kp][m] and tile_b[kp][n], double-buffered: one barrier per slice.
+// Each slice's global loads are issued before the previous slice is
+// multiplied; shared-memory operands are read one k-pair ahead.
+// RX 5700 (1408 rows): 8.4-9.5 -> 9.7-10.2 TFLOP/s against the generic
+// bounds-checked version (no address math or bounds checks in the loop,
+// 64-byte row segments per 4 lanes, all 256 threads staging B).
+#ifndef EPI
+#define EPI 0
+#endif
+// Compile-time transB (one variant per orientation): with a runtime choice the
+// two B load shapes met in a phi, and on some builds the compiler resolved it
+// with copies right after the loads (s_waitcnt vmcnt(0)), exposing the global
+// load latency every slice (-13% on the gate/up GEMM).
+#ifndef TRANSB
+#define TRANSB 1
+#endif
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { uvec4 a8[]; };
+layout(std430, binding = 1) readonly buffer B { uvec4 b8[]; };
+layout(std430, binding = 1) readonly buffer B2 { uvec2 b4[]; };
+layout(std430, binding = 2) writeonly buffer C { vec4 c4[]; };
+layout(std430, binding = 3) readonly buffer Bias { vec4 bias4[]; };
+layout(std430, binding = 4) readonly buffer X { vec4 xr4[]; };
+layout(std430, binding = 5) readonly buffer L { vec4 lw4[]; };
+layout(std430, binding = 6) readonly buffer Res { vec4 res4[]; };
+#if EPI == 2
+layout(std430, binding = 7) readonly buffer G { uvec4 gu4[]; };
+layout(std430, binding = 8) writeonly buffer D { uvec4 dgu4[]; };
+#else
+layout(std430, binding = 7) writeonly buffer G { uvec2 gu2[]; };
+layout(std430, binding = 8) writeonly buffer F { uint f2[]; };
+#endif
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int transA;   // must be 0
+    int transB;   // must equal TRANSB
+    float alpha;
+    int ksplit;   // 0 or 1 = normal; >1 = split-K chunks along gl_WorkGroupID.z (EPI == 0)
+    int strideB;
+    int strideC;  // M * N when ksplit > 1
+    int has_bias;
+    int R;
+    float lscale;
+    int ls_n;
+    int ls_r;
+    int ldx;
+    int lmode;
+    int seg1;
+    int seg2;
+    int has_res;
+    int store_gu;
+    float oscale;
+} pc;
+
+const int BM = 128;
+const int BN = 64;
+const int BK = 32;
+const int KP = BK / 2;
+
+shared uvec4 tile_a[2][KP][BM / 4];
+shared uvec4 tile_b[2][KP][BN / 4];
+
+// 32 k-paired FMAs of one k-pair: rows (a0, a1) x columns b.
+void mma(inout uint part[8][4], uvec4 a0, uvec4 a1, uvec4 b) {
+    f16vec2 av[8];
+    f16vec2 bv[4];
+    [[unroll]] for (int q = 0; q < 4; ++q) {
+        av[q] = unpackFloat2x16(a0[q]);
+        av[q + 4] = unpackFloat2x16(a1[q]);
+        bv[q] = unpackFloat2x16(b[q]);
+    }
+    [[unroll]] for (int i = 0; i < 8; ++i)
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            part[i][j] = packFloat2x16(fma(av[i], bv[j], unpackFloat2x16(part[i][j])));
+}
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.y) * 16 + int(gl_LocalInvocationID.x);
+    // 8x4 wave32 tile: each wave32 covers 8 unique tx x 4 unique ty (256B LDS/kp vs 320B).
+    const int tx = (tid & 7) | (((tid >> 5) & 1) << 3);
+    const int ty = ((tid >> 3) & 3) | ((tid >> 6) << 2);
+    const int br = int(gl_WorkGroupID.y) * BM;
+    const int bc = int(gl_WorkGroupID.x) * BN;
+    const int gz = int(gl_WorkGroupID.z);
+    const bool b_kc = TRANSB != 0;
+    const int nz = min(pc.K, 0);  // opaque zero: keeps loops rolled
+
+    const int ns_tot = pc.K / BK;
+    const int ksp = pc.ksplit > 1 ? pc.ksplit : 1;
+    const int s0 = ksp > 1 ? (gz * ns_tot) / ksp : 0;
+    const int s1 = ksp > 1 ? ((gz + 1) * ns_tot) / ksp : ns_tot;
+    const int ns = s1 - s0;
+
+    // Staging lanes. A: rows br + ar and br + 64 + ar, k 8aq .. +7 (4 lanes
+    // per 64-byte row segment). B^T [N,K]: column bc + (tid >> 2), k
+    // 8 (tid & 3) .. +7. B [K,N]: k-pair kb = tid >> 4, columns
+    // bc + 4 (tid & 15) .. +3 of rows 2kb and 2kb + 1 (interleaved).
+    const int ar = tid >> 2;
+    const int aq = tid & 3;
+    int pa0 = ((min(br + ar, pc.M - 1) * pc.K + 8 * aq) >> 3) + s0 * (BK / 8);
+    int pa1 = ((min(br + 64 + ar, pc.M - 1) * pc.K + 8 * aq) >> 3) + s0 * (BK / 8);
+    const int bn = tid >> 2;
+    const int kb = tid >> 4;
+    const int bq = tid & 15;
+    const int sb = b_kc ? BK / 8 : 8 * pc.N;  // per-slice advance (uvec4 / uvec2)
+    const int rb = pc.N >> 2;                 // uvec2 per row of B [K,N]
+    int pb = (b_kc ? (((bc + bn) * pc.K + 8 * aq) >> 3) : ((2 * kb * pc.N + bc + 4 * bq) >> 2)) + s0 * sb;
+
+    vec4 acc[8];
+    [[unroll]] for (int i = 0; i < 8; ++i) acc[i] = vec4(0.0);
+
+    uvec4 wa0 = a8[pa0];
+    uvec4 wa1 = a8[pa1];
+    uvec4 wb = b_kc ? b8[pb] : uvec4(b4[pb], b4[pb + rb]);
+    int buf = 0;
+    for (int s = 0; s <= ns; ++s) {
+        // Stage the fetched slice into buf (s = 0) or the other buffer.
+        {
+            const int sbuf = s == 0 ? 0 : buf ^ 1;
+            if (s > 0 && s == ns) break;
+            [[unroll]] for (int q = 0; q < 4; ++q) {
+                tile_a[sbuf][4 * aq + q][ar >> 2][ar & 3] = wa0[q];
+                tile_a[sbuf][4 * aq + q][16 + (ar >> 2)][ar & 3] = wa1[q];
+            }
+            if (b_kc) {
+                [[unroll]] for (int q = 0; q < 4; ++q) tile_b[sbuf][4 * aq + q][bn >> 2][bn & 3] = wb[q];
+            } else {
+                // wb = (row 2kb: cols 0..3, row 2kb+1: cols 0..3) -> k-pair words.
+                uvec4 w;
+                w.x = (wb.x & 0xFFFFu) | (wb.z << 16);
+                w.y = (wb.x >> 16) | (wb.z & 0xFFFF0000u);
+                w.z = (wb.y & 0xFFFFu) | (wb.w << 16);
+                w.w = (wb.y >> 16) | (wb.w & 0xFFFF0000u);
+                tile_b[sbuf][kb][bq] = w;
+            }
+            barrier();
+            buf = sbuf;
+        }
+        // Fetch the next slice while this one is multiplied.
+        if (s + 1 < ns) {
+            pa0 += BK / 8;
+            pa1 += BK / 8;
+            pb += sb;
+            wa0 = a8[pa0];
+            wa1 = a8[pa1];
+            wb = b_kc ? b8[pb] : uvec4(b4[pb], b4[pb + rb]);
+        }
+        // 16 k-pairs in two rolled halves (unrolled whole, the compiler
+        // preloads every operand and loses occupancy); partials held as
+        // packed uint bits so each stays one VGPR per v_pk_fmac_f16.
+        uint part[8][4];
+        [[unroll]] for (int i = 0; i < 8; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j) part[i][j] = 0u;
+        for (int kq = 0; kq < 2 + nz; ++kq) {
+            uvec4 ra0 = tile_a[buf][kq * 8][ty];
+            uvec4 ra1 = tile_a[buf][kq * 8][ty + 16];
+            uvec4 rb0 = tile_b[buf][kq * 8][tx];
+            [[unroll]] for (int ku = 0; ku < 8; ++ku) {
+                const int kp = kq * 8 + ku;
+                uvec4 na0 = ra0, na1 = ra1, nb0 = rb0;
+                if (ku < 7) {
+                    na0 = tile_a[buf][kp + 1][ty];
+                    na1 = tile_a[buf][kp + 1][ty + 16];
+                    nb0 = tile_b[buf][kp + 1][tx];
+                }
+                mma(part, ra0, ra1, rb0);
+                ra0 = na0;
+                ra1 = na1;
+                rb0 = nb0;
+            }
+        }
+        [[unroll]] for (int i = 0; i < 8; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const vec2 p = vec2(unpackFloat2x16(part[i][j]));
+                acc[i][j] += p.x + p.y;
+            }
+    }
+
+    // Epilogue: low-rank term, 4 ranks per step through 16-byte loads.
+    int rows[8];
+    [[unroll]] for (int i = 0; i < 8; ++i)
+        rows[i] = min(br + (i < 4 ? ty * 4 + i : 64 + ty * 4 + (i - 4)), pc.M - 1);
+    const int c0 = bc + tx * 4;
+    [[unroll]] for (int i = 0; i < 8; ++i) acc[i] *= pc.alpha;
+    // Column groups: segments are whole 64-column tiles; pairs alternate.
+    if (gz == 0) {
+        const int g0 = pc.lmode == 1 ? ((bc >= pc.seg1 ? 1 : 0) + (bc >= pc.seg2 ? 1 : 0)) * pc.R : 0;
+        const int g1 = pc.lmode == 2 ? pc.R : g0;
+        for (int r = 0; r < pc.R; r += 4) {
+            // lq[q] = lscale * L(c0 .. c0 + 3, r + q)
+            vec4 lq[4];
+            if (pc.ls_n == 1) {
+                [[unroll]] for (int q = 0; q < 4; ++q) lq[q] = lw4[((r + q) * pc.ls_r + c0) >> 2];
+            } else {
+                vec4 t[4];
+                [[unroll]] for (int j = 0; j < 4; ++j) t[j] = lw4[((c0 + j) * pc.ls_n + r) >> 2];
+                [[unroll]] for (int q = 0; q < 4; ++q) lq[q] = vec4(t[0][q], t[1][q], t[2][q], t[3][q]);
+            }
+            [[unroll]] for (int q = 0; q < 4; ++q) lq[q] *= pc.lscale;
+            if (pc.lmode == 2) {
+                [[unroll]] for (int i = 0; i < 8; ++i) {
+                    const vec4 x0 = xr4[(rows[i] * pc.ldx + g0 + r) >> 2];
+                    const vec4 x1 = xr4[(rows[i] * pc.ldx + g1 + r) >> 2];
+                    [[unroll]] for (int q = 0; q < 4; ++q)
+                        acc[i] += vec4(x0[q], x1[q], x0[q], x1[q]) * lq[q];
+                }
+            } else {
+                [[unroll]] for (int i = 0; i < 8; ++i) {
+                    const vec4 x0 = xr4[(rows[i] * pc.ldx + g0 + r) >> 2];
+                    [[unroll]] for (int q = 0; q < 4; ++q) acc[i] += x0[q] * lq[q];
+                }
+            }
+        }
+    }
+    const vec4 bv4 = (gz == 0 && pc.has_bias != 0) ? bias4[c0 >> 2] : vec4(0.0);
+#if EPI == 0
+    const int zoff = ksp > 1 ? (gz * pc.strideC) >> 2 : 0;
+    for (int i = 0; i < 8; ++i) {
+        const int row = br + (i < 4 ? ty * 4 + i : 64 + ty * 4 + (i - 4));
+        if (row >= pc.M) continue;
+        const int e4 = (row * pc.N + c0) >> 2;
+        vec4 v = acc[i] + bv4;
+        if (gz == 0 && pc.has_res != 0) v += res4[e4];
+        c4[zoff + e4] = v;
+    }
+#elif EPI == 1
+    // N is a multiple of 64 here, so the whole quad is in range.
+    for (int i = 0; i < 8; ++i) {
+        const int row = br + (i < 4 ? ty * 4 + i : 64 + ty * 4 + (i - 4));
+        if (row >= pc.M || c0 >= pc.N) continue;
+        // f from the fp16-rounded (g, u): silu_gu recomputes it bit-exactly
+        // from the stored activations, so stored and recomputed paths agree.
+        const uvec2 w = uvec2(packHalf2x16((acc[i] + bv4).xy), packHalf2x16((acc[i] + bv4).zw));
+        const vec4 v = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+        const float f0 = v.x / (1.0 + exp(-v.x)) * v.y;
+        const float f1 = v.z / (1.0 + exp(-v.z)) * v.w;
+        f2[(row * (pc.N >> 1) + (c0 >> 1)) >> 1] = packHalf2x16(vec2(f0, f1));
+        if (pc.store_gu != 0) gu2[(row * pc.N + c0) >> 2] = w;
+    }
+#else
+    // dgu: (g,u) pairs of the 4 columns are 8 consecutive halves of G [M, 2N].
+    for (int i = 0; i < 8; ++i) {
+        const int row = br + (i < 4 ? ty * 4 + i : 64 + ty * 4 + (i - 4));
+        if (row >= pc.M || c0 >= pc.N) continue;
+        const vec4 df = acc[i] + bv4;
+        const int e4 = (row * pc.N + c0) >> 2;  // uvec4 index: (row*2N + 2*c0) / 8
+        const uvec4 w = gu4[e4];
+        uvec4 o;
+        for (int j = 0; j < 4; ++j) {
+            const vec2 gu = unpackHalf2x16(w[j]);
+            const float s = 1.0 / (1.0 + exp(-gu.x));
+            const float dg = df[j] * gu.y * s * (1.0 + gu.x * (1.0 - s));
+            const float du = df[j] * gu.x * s;
+            o[j] = packHalf2x16(vec2(dg, du) * pc.oscale);
+        }
+        dgu4[e4] = o;
+    }
+#endif
+}

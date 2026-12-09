@@ -1,0 +1,300 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// GENERATED from matmul_f16p128.comp by hand: same kernel with a fused
+// epilogue for LoRA linears:
+//   C[m,n] = alpha * (op(A) op(B))[m,n] + bias[n] + lscale * sum_r X[m,r] * L[n,r]
+// X is [M,R] fp32 (x A^T forward, scale * dy B backward), L element (n,r) is
+// at l[n * ls_n + r * ls_r] (B [N,R]: ls_n=R, ls_r=1; A [R,N]: ls_n=1, ls_r=N).
+// Packed fp16 matmul, fp32 output: C = alpha * op(A) * op(B).
+//
+// Packing is along K: each f16vec2 lane pair holds (x[k], x[k+1]) for one row
+// of A or one column of B, so a single v_pk_fma_f16 computes two k-steps of
+// one output with no broadcasts. Every output keeps an f16vec2 partial over a
+// BK=32 slice (16 products per lane), folded into fp32 after the slice, so
+// fp16 rounding never spans more than 16 products.
+//
+// 128x64 workgroup tile (M x N), 16x16 threads, 8x4 outputs per thread (rows
+// ty*4 and 64+ty*4, cols tx*4). 8x8 per thread needed 224 VGPRs and spilled;
+// 8x4 keeps partials + accumulators in ~half the registers. Shared memory holds
+// k-pair words ([k/2][m]) so each thread reads uvec4 (4 rows or cols);
+// double-buffered (2 x 16 x (128 + 64) x 4 B = 24 KiB).
+// A/B are packed fp16 buffers. transA: A stored [K,M]; transB: B stored [N,K].
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { uvec4 a8[]; };
+layout(std430, binding = 1) readonly buffer B { uvec4 b8[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 4) readonly buffer X { float xr[]; };
+layout(std430, binding = 5) readonly buffer L { float lw[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int transA;
+    int transB;
+    float alpha;
+    int strideA;
+    int strideB;
+    int strideC;
+    int has_bias;
+    int R;
+    float lscale;
+    int ls_n;
+    int ls_r;
+} pc;
+
+const int BM = 128;
+const int BN = 64;
+const int BK = 32;
+const int KP = BK / 2;
+
+shared uvec4 tile_a[2][KP][BM / 4];
+shared uvec4 tile_b[2][KP][BN / 4];
+
+// Batched: workgroup z selects batch element z; strideA/B/C are per-batch
+// element offsets (0 for a plain matmul).
+int offA, offB, offC;
+
+// Raw 16-bit pattern of half i in the packed buffer (8 halves per uvec4).
+uint half_bits(bool is_a, int i) {
+    const uint w = is_a ? a8[i >> 3][(i >> 1) & 3] : b8[i >> 3][(i >> 1) & 3];
+    return (w >> ((i & 1) * 16)) & 0xFFFFu;
+}
+
+// Eight consecutive halves of a row-major [rows, cols] matrix starting at
+// (r, c0), zero-padded. One 16-byte load when aligned.
+uvec4 load8(bool is_a, int r, int c0, int rows, int cols) {
+    if (r >= rows) return uvec4(0u);
+    const int off = is_a ? offA : offB;
+    const int base = off + r * cols + c0;
+    if ((cols & 7) == 0 && (off & 7) == 0 && c0 + 8 <= cols) return is_a ? a8[base >> 3] : b8[base >> 3];
+    uvec4 v = uvec4(0u);
+    for (int q = 0; q < 8; ++q) {
+        if (c0 + q < cols) v[q >> 1] |= half_bits(is_a, base + q) << ((q & 1) * 16);
+    }
+    return v;
+}
+
+// Four consecutive halves (as two words) at (r, c0), zero-padded.
+uvec2 load4(bool is_a, int r, int c0, int rows, int cols) {
+    if (r >= rows) return uvec2(0u);
+    const int off = is_a ? offA : offB;
+    const int base = off + r * cols + c0;
+    if ((cols & 3) == 0 && (off & 3) == 0 && c0 + 4 <= cols) {
+        const uvec4 v = is_a ? a8[base >> 3] : b8[base >> 3];
+        return (base & 4) == 0 ? v.xy : v.zw;
+    }
+    uvec2 v = uvec2(0u);
+    for (int q = 0; q < 4; ++q) {
+        if (c0 + q < cols) v[q >> 1] |= half_bits(is_a, base + q) << ((q & 1) * 16);
+    }
+    return v;
+}
+
+// Stage one BK slice of an operand into shared memory as k-pair words.
+//   k-contiguous storage (A [M,K], B^T [N,K]): thread owns row tid/2 and k-pairs
+//     (tid&1)*8 .. +8, i.e. 16 consecutive halves = two 16-byte loads whose
+//     words already are (k, k+1) pairs.
+//   mn-contiguous storage (A^T [K,M], B [K,N]): thread owns k-pair tid/16 and
+//     8 rows/cols (tid&15)*8 .. +8; loads rows k and k+1 and interleaves them.
+void fetch(bool is_a, bool kcontig, int k0, int tid, int base_mn, int MN,
+           out uvec4 w0, out uvec4 w1) {
+    if (kcontig) {
+        const int r = base_mn + (tid >> 1);
+        const int kk = k0 + (tid & 1) * 16;
+        w0 = load8(is_a, r, kk, MN, pc.K);
+        w1 = load8(is_a, r, kk + 8, MN, pc.K);
+    } else {
+        const int k = k0 + (tid >> 4) * 2;
+        const int c0 = base_mn + (tid & 15) * 8;
+        const uvec4 lo = load8(is_a, k, c0, pc.K, MN);
+        const uvec4 hi = load8(is_a, k + 1, c0, pc.K, MN);
+        // Interleave: word q = (lo half q) | (hi half q) << 16, q = 0..7.
+        uvec4 r0, r1;
+        for (int q = 0; q < 4; ++q) {
+            const uint l = lo[q >> 1] >> ((q & 1) * 16);
+            const uint h = hi[q >> 1] >> ((q & 1) * 16);
+            r0[q] = (l & 0xFFFFu) | (h << 16);
+            const uint l2 = lo[(q + 4) >> 1] >> ((q & 1) * 16);
+            const uint h2 = hi[(q + 4) >> 1] >> ((q & 1) * 16);
+            r1[q] = (l2 & 0xFFFFu) | (h2 << 16);
+        }
+        w0 = r0;
+        w1 = r1;
+    }
+}
+
+void stage_a(int buf, bool kcontig, int tid, uvec4 w0, uvec4 w1) {
+    if (kcontig) {
+        const int m = tid >> 1;
+        const int kp = (tid & 1) * 8;
+        for (int q = 0; q < 4; ++q) {
+            tile_a[buf][kp + q][m >> 2][m & 3] = w0[q];
+            tile_a[buf][kp + 4 + q][m >> 2][m & 3] = w1[q];
+        }
+    } else {
+        const int kp = tid >> 4;
+        const int m4 = (tid & 15) * 2;
+        tile_a[buf][kp][m4] = w0;
+        tile_a[buf][kp][m4 + 1] = w1;
+    }
+}
+
+// B slice is 64 columns x 16 k-pairs = 1024 words, one uvec4 per thread.
+//   k-contiguous (B^T [N,K]): col tid/4, k-pairs (tid&3)*4 .. +4.
+//   n-contiguous (B [K,N]):   k-pair tid/16, cols (tid&15)*4 .. +4.
+uvec4 fetch_b(bool kcontig, int k0, int tid, int bc) {
+    if (kcontig) {
+        return load8(false, bc + (tid >> 2), k0 + (tid & 3) * 8, pc.N, pc.K);
+    }
+    // n-contiguous: threads 0..127 each own k-pair tid/8 and 8 columns
+    // (tid&7)*8: two 16-byte row loads, interleaved into 8 k-pair words.
+    // (handled by fetch_b2; not reached)
+    return uvec4(0u);
+}
+
+void fetch_b2(int k0, int tid, int bc, out uvec4 w0, out uvec4 w1) {
+    w0 = uvec4(0u);
+    w1 = uvec4(0u);
+    if (tid >= 128) return;
+    const int k = k0 + (tid >> 3) * 2;
+    const int c0 = bc + (tid & 7) * 8;
+    const uvec4 lo = load8(false, k, c0, pc.K, pc.N);
+    const uvec4 hi = load8(false, k + 1, c0, pc.K, pc.N);
+    for (int q = 0; q < 4; ++q) {
+        const uint l = lo[q >> 1] >> ((q & 1) * 16);
+        const uint h = hi[q >> 1] >> ((q & 1) * 16);
+        w0[q] = (l & 0xFFFFu) | (h << 16);
+        const uint l2 = lo[(q + 4) >> 1] >> ((q & 1) * 16);
+        const uint h2 = hi[(q + 4) >> 1] >> ((q & 1) * 16);
+        w1[q] = (l2 & 0xFFFFu) | (h2 << 16);
+    }
+}
+
+void stage_b2(int buf, int tid, uvec4 w0, uvec4 w1) {
+    if (tid >= 128) return;
+    const int kp = tid >> 3;
+    const int c4 = (tid & 7) * 2;
+    tile_b[buf][kp][c4] = w0;
+    tile_b[buf][kp][c4 + 1] = w1;
+}
+
+void stage_b(int buf, bool kcontig, int tid, uvec4 w) {
+    if (kcontig) {
+        const int n = tid >> 2;
+        const int kp = (tid & 3) * 4;
+        for (int q = 0; q < 4; ++q) tile_b[buf][kp + q][n >> 2][n & 3] = w[q];
+    } else {
+        tile_b[buf][tid >> 4][tid & 15] = w;
+    }
+}
+
+void main() {
+    offA = int(gl_WorkGroupID.z) * pc.strideA;
+    offB = int(gl_WorkGroupID.z) * pc.strideB;
+    offC = int(gl_WorkGroupID.z) * pc.strideC;
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int tid = ty * 16 + tx;
+    const int br = int(gl_WorkGroupID.y) * BM;
+    const int bc = int(gl_WorkGroupID.x) * BN;
+    const bool a_kc = pc.transA == 0;
+    const bool b_kc = pc.transB != 0;
+
+    vec4 acc[8];
+    for (int i = 0; i < 8; ++i) acc[i] = vec4(0.0);
+
+    uvec4 a0w, a1w, bw, bw1;
+    fetch(true, a_kc, 0, tid, br, pc.M, a0w, a1w);
+    if (b_kc) bw = fetch_b(true, 0, tid, bc); else fetch_b2(0, tid, bc, bw, bw1);
+    stage_a(0, a_kc, tid, a0w, a1w);
+    if (b_kc) stage_b(0, true, tid, bw); else stage_b2(0, tid, bw, bw1);
+    barrier();
+
+    int buf = 0;
+    for (int k0 = 0; k0 < pc.K; k0 += BK) {
+        const bool more = k0 + BK < pc.K;
+        if (more) {
+            fetch(true, a_kc, k0 + BK, tid, br, pc.M, a0w, a1w);
+            if (b_kc) bw = fetch_b(true, k0 + BK, tid, bc); else fetch_b2(k0 + BK, tid, bc, bw, bw1);
+        }
+
+        // Partials held as packed uint bits: as f16vec2 the compiler split each
+        // into two 16-bit halves and repacked them every k-step (v_pack +
+        // sdwa moves, ~35% extra ALU); as uint they stay one VGPR per pk_fma.
+        // RX 5700: 6.2 -> 9.1 TFLOP/s on 1700x8960x1536.
+        uint part[8][4];
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 4; ++j) part[i][j] = 0u;
+
+        // Not unrolled: full unrolling let the compiler preload all 16 k-pairs
+        // (183 VGPRs, ~2 waves/SIMD); a rolled loop keeps occupancy up.
+        // Unroll 8 k-pairs at a time (two outer iterations per slice). With
+        // all 16 unrolled the compiler preloads every operand (183 VGPRs, ~2
+        // waves/SIMD); fully rolled it stalls on each LDS read. Measured on the
+        // RX 5700 at 4096^3: unroll 2 -> 3.7, 4 -> 5.1, 8 -> 6.05 TFLOP/s.
+        // AMD's compiler ignores [[dont_unroll]], so the outer bound is made
+        // opaque (pc.K is never negative, so kq_end == KP / 8).
+        const int kq_end = KP / 8 + min(pc.K, 0);
+        for (int kq = 0; kq < kq_end; ++kq)
+        [[unroll]] for (int ku = 0; ku < 8; ++ku) {
+            const int kp = kq * 8 + ku;
+            const uvec4 ra0 = tile_a[buf][kp][ty];
+            const uvec4 ra1 = tile_a[buf][kp][ty + 16];
+            const uvec4 rb0 = tile_b[buf][kp][tx];
+            f16vec2 av[8];
+            f16vec2 bv[4];
+            for (int q = 0; q < 4; ++q) {
+                av[q] = unpackFloat2x16(ra0[q]);
+                av[q + 4] = unpackFloat2x16(ra1[q]);
+                bv[q] = unpackFloat2x16(rb0[q]);
+            }
+            for (int i = 0; i < 8; ++i)
+                for (int j = 0; j < 4; ++j)
+                    part[i][j] = packFloat2x16(fma(av[i], bv[j], unpackFloat2x16(part[i][j])));
+        }
+
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 4; ++j) {
+                const vec2 p = vec2(unpackFloat2x16(part[i][j]));
+                acc[i][j] += p.x + p.y;
+            }
+
+        if (more) {
+            const int nb = buf ^ 1;
+            stage_a(nb, a_kc, tid, a0w, a1w);
+            if (b_kc) stage_b(nb, true, tid, bw); else stage_b2(nb, tid, bw, bw1);
+            barrier();
+            buf = nb;
+        }
+    }
+
+    // Epilogue: low-rank term (R <= 32), r outer so each L value loads once.
+    int rows[8];
+    for (int i = 0; i < 8; ++i)
+        rows[i] = min(br + (i < 4 ? ty * 4 + i : 64 + ty * 4 + (i - 4)), pc.M - 1);
+    int cols[4];
+    for (int j = 0; j < 4; ++j) cols[j] = min(bc + tx * 4 + j, pc.N - 1);
+    for (int i = 0; i < 8; ++i) acc[i] *= pc.alpha;
+    for (int r = 0; r < pc.R; ++r) {
+        vec4 l4;
+        for (int j = 0; j < 4; ++j) l4[j] = lw[cols[j] * pc.ls_n + r * pc.ls_r] * pc.lscale;
+        for (int i = 0; i < 8; ++i) acc[i] += xr[rows[i] * pc.R + r] * l4;
+    }
+    vec4 bv4 = vec4(0.0);
+    if (pc.has_bias != 0)
+        for (int j = 0; j < 4; ++j) bv4[j] = bias[cols[j]];
+    for (int i = 0; i < 8; ++i) {
+        const int row = br + (i < 4 ? ty * 4 + i : 64 + ty * 4 + (i - 4));
+        if (row >= pc.M) continue;
+        for (int j = 0; j < 4; ++j) {
+            const int col = bc + tx * 4 + j;
+            if (col < pc.N) c[offC + row * pc.N + col] = acc[i][j] + bv4[j];
+        }
+    }
+}

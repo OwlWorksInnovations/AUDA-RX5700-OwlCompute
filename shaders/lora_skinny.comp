@@ -1,0 +1,117 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// Low-rank products of the fused Qwen layer, at most 48 output columns:
+//   O[m, o_col + n] = alpha * sum_{k < K} A[m, a_k0 + k] * Bv(k, n)
+// A [M, lda] fp32, or packed fp16 when a_half (lda, a_k0 even). B fp32:
+//   trans_b: Bv(k, n) = B[n * ldb + b_k0 + k]    (LoRA A [N, K]:  x A^T)
+//   else:    Bv(k, n) = B[(b_k0 + k) * ldb + n]  (LoRA B rows:   dy B)
+// pair: A's columns are interleaved (gate, up) pairs and so are B's rows
+//   (N = 2R, R <= 16): outputs n < R sum the even k, outputs R + n the odd k.
+// A workgroup covers 64 rows and one K chunk (workgroup y). With several
+// chunks the partials go to O + chunk * M * ldo (o_col = 0) and chunk_sum
+// adds them into place.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { uint aw[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int lda;
+    int a_k0;
+    int a_half;
+    int ldb;
+    int b_k0;
+    int trans_b;
+    int pair;
+    float alpha;
+    int chunk;
+    int ldo;
+    int o_col;
+} pc;
+
+const int TM = 64;
+const int TK = 32;
+shared float As[TM][TK + 1];
+shared float Bs[TK][49];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int n = tid & 15;
+    const int rg = tid >> 4;
+    const int m0 = int(gl_WorkGroupID.x) * TM;
+    const int k0 = int(gl_WorkGroupID.y) * pc.chunk;
+    const int k1 = min(pc.K, k0 + pc.chunk);
+    const int bcols = pc.pair != 0 ? (pc.N >> 1) : pc.N;
+    float acc[4][3];
+    [[unroll]] for (int i = 0; i < 4; ++i)
+        [[unroll]] for (int j = 0; j < 3; ++j) acc[i][j] = 0.0;
+
+    for (int kt = k0; kt < k1; kt += TK) {
+        // A tile: 64 rows x 16 k-pairs.
+        [[unroll]] for (int q = 0; q < 4; ++q) {
+            const int idx = tid + q * 256;
+            const int r = idx >> 4;
+            const int kk = (idx & 15) * 2;
+            const int m = m0 + r;
+            const int k = kt + kk;
+            vec2 v = vec2(0.0);
+            if (m < pc.M && k < k1) {
+                const int e = m * pc.lda + pc.a_k0 + k;
+                if (pc.a_half != 0) v = unpackHalf2x16(aw[e >> 1]);
+                else v = vec2(uintBitsToFloat(aw[e]), uintBitsToFloat(aw[e + 1]));
+            }
+            As[r][kk] = v.x;
+            As[r][kk + 1] = v.y;
+        }
+        // B tile: 32 k x up to 48 columns.
+        [[unroll]] for (int q = 0; q < 6; ++q) {
+            const int idx = tid + q * 256;
+            const int kk = idx / 48;
+            const int nn = idx - kk * 48;
+            const int k = kt + kk;
+            float v = 0.0;
+            if (nn < bcols && k < k1)
+                v = pc.trans_b != 0 ? b[nn * pc.ldb + pc.b_k0 + k] : b[(pc.b_k0 + k) * pc.ldb + nn];
+            Bs[kk][nn] = v;
+        }
+        barrier();
+        if (pc.pair == 0) {
+            for (int kk = 0; kk < TK; ++kk) {
+                const float b0 = Bs[kk][n];
+                const float b1 = Bs[kk][n + 16];
+                const float b2 = Bs[kk][n + 32];
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    const float a = As[rg * 4 + i][kk];
+                    acc[i][0] += a * b0;
+                    acc[i][1] += a * b1;
+                    acc[i][2] += a * b2;
+                }
+            }
+        } else {
+            for (int kk = 0; kk < TK; kk += 2) {
+                const float be = Bs[kk][n];
+                const float bo = Bs[kk + 1][n];
+                [[unroll]] for (int i = 0; i < 4; ++i) {
+                    acc[i][0] += As[rg * 4 + i][kk] * be;
+                    acc[i][1] += As[rg * 4 + i][kk + 1] * bo;
+                }
+            }
+        }
+        barrier();
+    }
+    const int base = int(gl_WorkGroupID.y) * pc.M * pc.ldo + pc.o_col;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        const int m = m0 + rg * 4 + i;
+        if (m >= pc.M) continue;
+        [[unroll]] for (int j = 0; j < 3; ++j) {
+            int col = n + 16 * j;
+            if (pc.pair != 0) col = (j < 2 && n < (pc.N >> 1)) ? n + j * (pc.N >> 1) : pc.N;
+            if (col < pc.N) o[base + m * pc.ldo + col] = pc.alpha * acc[i][j];
+        }
+    }
+}

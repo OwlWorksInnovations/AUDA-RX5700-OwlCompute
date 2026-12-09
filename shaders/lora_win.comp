@@ -1,0 +1,177 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// Low-rank products of the fused Qwen layer:
+//   O[m, o_col + n] = alpha * sum_{k in chunk} A[m, a_k0 + k] * B[(b_k0 + k) * ldb + n],  n < NC
+// A [M, lda] is fp16 (AH = 1) or fp32 (AH = 0); B fp32, ldb floats per k row.
+// A workgroup covers TR = 32 * RT rows of one K chunk, walked in windows of
+// WB bytes per row. Each window is read with whole waves on few rows (DRAM
+// only streams on runs of >= 256-512 B; one row per lane reaches a third of
+// the bandwidth) and staged in LDS. Wave y (of 8) then takes its eighth of the
+// window, lane x the rows x + 32 r: the wave's k range is uniform, so B comes
+// through scalar loads straight into SGPR operands (no LDS traffic for B).
+// The 8 waves' partial sums are added through LDS at the end.
+// PAIR (NC = 32): A's columns are interleaved (gate, up) pairs and so are B's
+//   rows (ldb = 16): outputs n < 16 sum the even k, outputs 16 + n the odd k.
+// Workgroup y takes K chunk y. With several chunks the partials go to
+// O + y * M * ldo (o_col = 0) and chunk_sum adds them.
+// Host guarantees: K and chunk multiples of KW; lda, a_k0 multiples of 8;
+// ldb and b_k0 * ldb multiples of 4.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+#ifndef NC
+#define NC 16
+#endif
+#ifndef AH
+#define AH 1
+#endif
+#ifndef PAIR
+#define PAIR 0
+#endif
+#ifndef RT
+#define RT 1
+#endif
+#ifndef WB
+#define WB 512
+#endif
+
+layout(std430, binding = 0) readonly buffer A { uvec4 a4[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 b4[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int K;
+    int lda;
+    int a_k0;
+    int ldb;
+    int b_k0;
+    float alpha;
+    int chunk;
+    int ldo;
+    int o_col;
+} pc;
+
+#if AH
+const int EV = 8;         // k per uvec4
+const int KW = WB / 2;    // k per window
+#else
+const int EV = 4;
+const int KW = WB / 4;
+#endif
+const int TR = 32 * RT;          // rows per workgroup
+const int RQ = WB / 16;          // uvec4 per row per window
+const int RS = RQ + 1;           // LDS row stride (odd: conflict-free b128 reads by row)
+const int LR = TR * RQ / 256;    // uvec4 loads per thread per window
+const int SUB = KW / 8;          // k per wave per window
+const int SV = SUB / EV;         // uvec4 per row per wave per window
+#if PAIR
+const int BW = 16;               // B floats per k row
+#else
+const int BW = NC;
+#endif
+const int KB = BW <= 16 ? 4 : (BW <= 32 ? 2 : 1);  // B rows per batch (<= 64 SGPRs)
+const int RED = 8 * 32 * 17 / 4;                    // reduction space in uvec4
+shared uvec4 As[TR * RS > RED ? TR * RS : RED];
+
+void main() {
+    const int lx = int(gl_LocalInvocationID.x);
+    const int wy = int(gl_LocalInvocationID.y);
+    const int tid = wy * 32 + lx;
+    const int m0 = int(gl_WorkGroupID.x) * TR;
+    const int k0 = int(gl_WorkGroupID.y) * pc.chunk;
+    const int k1 = min(pc.K, k0 + pc.chunk);
+    const int rowq = pc.lda / EV;
+    int lbase[LR], lds[LR];
+    [[unroll]] for (int i = 0; i < LR; ++i) {
+        const int f = tid + 256 * i;
+        const int row = f / RQ, col = f - row * RQ;
+        lbase[i] = min(m0 + row, pc.M - 1) * rowq + pc.a_k0 / EV + col;
+        lds[i] = row * RS + col;
+    }
+
+    float acc[RT][NC];
+    [[unroll]] for (int r = 0; r < RT; ++r)
+        [[unroll]] for (int n = 0; n < NC; ++n) acc[r][n] = 0.0;
+
+    uvec4 nx[LR];
+    [[unroll]] for (int i = 0; i < LR; ++i) nx[i] = a4[lbase[i] + k0 / EV];
+    for (int kw = k0; kw < k1; kw += KW) {
+        barrier();  // the previous window's readers are done
+        [[unroll]] for (int i = 0; i < LR; ++i) As[lds[i]] = nx[i];
+        barrier();
+        if (kw + KW < k1) {
+            [[unroll]] for (int i = 0; i < LR; ++i) nx[i] = a4[lbase[i] + (kw + KW) / EV];
+        }
+        const int ks = kw + wy * SUB;  // wave-uniform
+        uvec4 av[RT][SV];
+        [[unroll]] for (int r = 0; r < RT; ++r)
+            [[unroll]] for (int v = 0; v < SV; ++v) av[r][v] = As[(lx + 32 * r) * RS + wy * SV + v];
+        [[unroll]] for (int v = 0; v < SV; ++v) {
+            float a[RT][EV];
+            [[unroll]] for (int r = 0; r < RT; ++r) {
+#if AH
+                vec2 p = unpackHalf2x16(av[r][v].x);
+                a[r][0] = p.x; a[r][1] = p.y;
+                p = unpackHalf2x16(av[r][v].y);
+                a[r][2] = p.x; a[r][3] = p.y;
+                p = unpackHalf2x16(av[r][v].z);
+                a[r][4] = p.x; a[r][5] = p.y;
+                p = unpackHalf2x16(av[r][v].w);
+                a[r][6] = p.x; a[r][7] = p.y;
+#else
+                a[r][0] = uintBitsToFloat(av[r][v].x);
+                a[r][1] = uintBitsToFloat(av[r][v].y);
+                a[r][2] = uintBitsToFloat(av[r][v].z);
+                a[r][3] = uintBitsToFloat(av[r][v].w);
+#endif
+            }
+            [[unroll]] for (int e0 = 0; e0 < EV; e0 += KB) {
+                vec4 bq[KB][BW / 4];
+                [[unroll]] for (int j = 0; j < KB; ++j) {
+                    const int kb = ((pc.b_k0 + ks + v * EV + e0 + j) * pc.ldb) >> 2;
+                    [[unroll]] for (int q = 0; q < BW / 4; ++q) bq[j][q] = b4[kb + q];
+                }
+                [[unroll]] for (int j = 0; j < KB; ++j) {
+                    const int e = e0 + j;
+#if PAIR
+                    const int ob = (e & 1) * 16;
+#else
+                    const int ob = 0;
+#endif
+                    [[unroll]] for (int q = 0; q < BW / 4; ++q)
+                        [[unroll]] for (int r = 0; r < RT; ++r) {
+                            acc[r][ob + 4 * q] += a[r][e] * bq[j][q].x;
+                            acc[r][ob + 4 * q + 1] += a[r][e] * bq[j][q].y;
+                            acc[r][ob + 4 * q + 2] += a[r][e] * bq[j][q].z;
+                            acc[r][ob + 4 * q + 3] += a[r][e] * bq[j][q].w;
+                        }
+                }
+            }
+        }
+    }
+
+    // Sum the 8 waves' partials for 32 rows x 16 columns at a time:
+    // red[w][row][17] floats (stride 17: conflict-free) in the As space.
+    const int ob = int(gl_WorkGroupID.y) * pc.M * pc.ldo + pc.o_col;
+    [[unroll]] for (int r = 0; r < RT; ++r)
+        [[unroll]] for (int c = 0; c < NC / 16; ++c) {
+            barrier();
+            [[unroll]] for (int n = 0; n < 16; ++n) {
+                const int f = (wy * 32 + lx) * 17 + n;
+                As[f >> 2][f & 3] = floatBitsToUint(acc[r][16 * c + n]);
+            }
+            barrier();
+            [[unroll]] for (int i = 0; i < 2; ++i) {
+                const int e = tid + 256 * i;
+                const int row = e >> 4, n = e & 15;
+                float s = 0.0;
+                [[unroll]] for (int w = 0; w < 8; ++w) {
+                    const int f = (w * 32 + row) * 17 + n;
+                    s += uintBitsToFloat(As[f >> 2][f & 3]);
+                }
+                const int m = m0 + 32 * r + row;
+                if (m < pc.M) o[ob + m * pc.ldo + 16 * c + n] = pc.alpha * s;
+            }
+        }
+}

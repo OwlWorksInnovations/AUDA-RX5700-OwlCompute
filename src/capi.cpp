@@ -1,0 +1,757 @@
+#include "owl/capi.h"
+
+#include "owl/nn.hpp"
+#include "owl/ops.hpp"
+#include "owl/qwen_layer.hpp"
+
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct OwlContext {
+  std::shared_ptr<owl::Context> ctx;
+};
+
+struct OwlTensor {
+  owl::Tensor tensor;
+};
+
+struct OwlQwenLayer {
+  std::unique_ptr<owl::QwenLayer> layer;
+};
+
+namespace {
+
+thread_local std::string g_error;
+
+void set_error(const std::exception& e) { g_error = e.what(); }
+void set_error(const char* e) { g_error = e; }
+
+OwlTensor* wrap(owl::Tensor t) {
+  auto* out = new OwlTensor();
+  out->tensor = std::move(t);
+  return out;
+}
+
+OwlContext* wrap_context(std::shared_ptr<owl::Context> ctx) {
+  auto* out = new OwlContext();
+  out->ctx = std::move(ctx);
+  return out;
+}
+
+bool check_tensor(const OwlTensor* t) {
+  if (!t || !t->tensor.valid()) {
+    set_error("null or invalid tensor");
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+extern "C" {
+
+const char* owl_version(void) { return "0.1.0"; }
+
+const char* owl_last_error(void) { return g_error.c_str(); }
+
+OwlContext* owl_context_create(void) {
+  try {
+    g_error.clear();
+    return wrap_context(owl::Context::create());
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+void owl_context_destroy(OwlContext* ctx) { delete ctx; }
+
+const char* owl_device_name(OwlContext* ctx) {
+  if (!ctx) {
+    set_error("null context");
+    return "";
+  }
+  return ctx->ctx->info().name.c_str();
+}
+
+const char* owl_device_uuid(OwlContext* ctx) {
+  if (!ctx) {
+    set_error("null context");
+    return "";
+  }
+  return ctx->ctx->info().uuid.c_str();
+}
+
+int owl_context_flush(OwlContext* ctx) {
+  if (!ctx) {
+    set_error("null context");
+    return -1;
+  }
+  try {
+    g_error.clear();
+    ctx->ctx->flush();
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_context_submit(OwlContext* ctx) {
+  if (!ctx) {
+    set_error("null context");
+    return -1;
+  }
+  try {
+    g_error.clear();
+    ctx->ctx->submit();
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+double owl_last_gpu_ms(OwlContext* ctx) {
+  if (!ctx) {
+    set_error("null context");
+    return 0.0;
+  }
+  return ctx->ctx->last_gpu_ms();
+}
+
+OwlTensor* owl_tensor_create(OwlContext* ctx, const int64_t* shape, int ndim, int dtype,
+                             int requires_grad) {
+  if (!ctx || !shape || ndim <= 0) {
+    set_error("invalid tensor arguments");
+    return nullptr;
+  }
+  try {
+    g_error.clear();
+    std::vector<std::int64_t> s(shape, shape + ndim);
+    return wrap(owl::make_tensor(ctx->ctx, std::move(s), static_cast<owl::DType>(dtype),
+                                 requires_grad != 0));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_tensor_from_host(OwlContext* ctx, const int64_t* shape, int ndim, int dtype,
+                                const void* data, int requires_grad) {
+  if (!ctx || !shape || ndim <= 0) {
+    set_error("invalid tensor arguments");
+    return nullptr;
+  }
+  try {
+    g_error.clear();
+    std::vector<std::int64_t> s(shape, shape + ndim);
+    return wrap(owl::tensor_from_host(ctx->ctx, std::move(s), static_cast<owl::DType>(dtype),
+                                      data, requires_grad != 0));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_tensor_zeros(OwlContext* ctx, const int64_t* shape, int ndim, int dtype,
+                            int requires_grad) {
+  if (!ctx || !shape || ndim <= 0) {
+    set_error("invalid tensor arguments");
+    return nullptr;
+  }
+  try {
+    g_error.clear();
+    std::vector<std::int64_t> s(shape, shape + ndim);
+    return wrap(owl::tensor_zeros(ctx->ctx, std::move(s), static_cast<owl::DType>(dtype),
+                                  requires_grad != 0));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+void owl_tensor_destroy(OwlTensor* t) { delete t; }
+
+int owl_tensor_ndim(const OwlTensor* t) {
+  if (!check_tensor(t)) return -1;
+  return static_cast<int>(t->tensor.shape().size());
+}
+
+int owl_tensor_shape(const OwlTensor* t, int64_t* out, int max_dims) {
+  if (!check_tensor(t) || !out || max_dims <= 0) return -1;
+  const auto& s = t->tensor.shape();
+  const int n = static_cast<int>(s.size());
+  const int count = n < max_dims ? n : max_dims;
+  for (int i = 0; i < count; ++i) out[i] = s[static_cast<std::size_t>(i)];
+  return n;
+}
+
+int64_t owl_tensor_numel(const OwlTensor* t) {
+  if (!check_tensor(t)) return -1;
+  return static_cast<int64_t>(t->tensor.numel());
+}
+
+int owl_tensor_dtype(const OwlTensor* t) {
+  if (!check_tensor(t)) return -1;
+  return static_cast<int>(t->tensor.dtype());
+}
+
+int owl_tensor_requires_grad(const OwlTensor* t) {
+  if (!check_tensor(t)) return 0;
+  return t->tensor.requires_grad() ? 1 : 0;
+}
+
+int owl_tensor_upload(OwlTensor* t, const void* data, uint64_t bytes) {
+  if (!check_tensor(t) || !data) {
+    set_error("invalid upload arguments");
+    return -1;
+  }
+  if (bytes > t->tensor.bytes()) {
+    set_error("upload exceeds tensor size");
+    return -1;
+  }
+  try {
+    t->tensor.upload(data, static_cast<std::size_t>(bytes));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_tensor_download(const OwlTensor* t, void* data, uint64_t bytes) {
+  if (!check_tensor(t) || !data) {
+    set_error("invalid download arguments");
+    return -1;
+  }
+  if (bytes > t->tensor.bytes()) {
+    set_error("download exceeds tensor size");
+    return -1;
+  }
+  try {
+    t->tensor.download(data, static_cast<std::size_t>(bytes));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_tensor_zero_grad(OwlTensor* t) {
+  if (!check_tensor(t)) return -1;
+  try {
+    t->tensor.zero_grad();
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_tensor_backward(OwlTensor* t) {
+  if (!check_tensor(t)) return -1;
+  try {
+    t->tensor.backward();
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+OwlTensor* owl_tensor_grad(OwlTensor* t) {
+  if (!check_tensor(t)) return nullptr;
+  try {
+    owl::Tensor g = t->tensor.grad();
+    if (!g.valid()) return nullptr;
+    return wrap(g);
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+int owl_tensor_fill(OwlTensor* t, float value) {
+  if (!check_tensor(t)) return -1;
+  try {
+    owl::fill_(t->tensor, value);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+OwlTensor* owl_matmul(OwlTensor* a, OwlTensor* b, int trans_a, int trans_b) {
+  if (!check_tensor(a) || !check_tensor(b)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::matmul(a->tensor, b->tensor, trans_a != 0, trans_b != 0));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_bias_add(OwlTensor* x, OwlTensor* bias) {
+  if (!check_tensor(x) || !check_tensor(bias)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::bias_add(x->tensor, bias->tensor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_bias_relu(OwlTensor* x, OwlTensor* bias) {
+  if (!check_tensor(x) || !check_tensor(bias)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::bias_relu(x->tensor, bias->tensor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_relu(OwlTensor* x) {
+  if (!check_tensor(x)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::relu(x->tensor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_sum_rows(OwlTensor* x) {
+  if (!check_tensor(x)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::sum_rows(x->tensor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_add(OwlTensor* a, OwlTensor* b) {
+  if (!check_tensor(a) || !check_tensor(b)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::add(a->tensor, b->tensor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_mul(OwlTensor* a, OwlTensor* b) {
+  if (!check_tensor(a) || !check_tensor(b)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::mul(a->tensor, b->tensor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_scale(OwlTensor* x, float factor) {
+  if (!check_tensor(x)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::scale(x->tensor, factor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_bmm(OwlTensor* a, OwlTensor* b, int trans_b) {
+  if (!check_tensor(a) || !check_tensor(b)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::bmm(a->tensor, b->tensor, trans_b != 0));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_softmax(OwlTensor* x, int causal, int seq, float scale) {
+  if (!check_tensor(x)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::softmax(x->tensor, causal != 0, seq, scale));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_layer_norm(OwlTensor* x, OwlTensor* gamma, OwlTensor* beta, float eps) {
+  if (!check_tensor(x) || !check_tensor(gamma) || !check_tensor(beta)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::layer_norm(x->tensor, gamma->tensor, beta->tensor, eps));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_gelu(OwlTensor* x) {
+  if (!check_tensor(x)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::gelu(x->tensor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_reshape(OwlTensor* x, const int64_t* shape, int ndim) {
+  if (!check_tensor(x) || !shape || ndim <= 0) {
+    set_error("invalid reshape arguments");
+    return nullptr;
+  }
+  try {
+    g_error.clear();
+    std::vector<std::int64_t> s(shape, shape + ndim);
+    return wrap(owl::reshape(x->tensor, std::move(s)));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_cast(OwlTensor* x, int dtype) {
+  if (!check_tensor(x)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::cast(x->tensor, static_cast<owl::DType>(dtype)));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_matmul_q8(OwlTensor* a, OwlTensor* wq, OwlTensor* scales) {
+  if (!check_tensor(a) || !check_tensor(wq) || !check_tensor(scales)) return nullptr;
+  try {
+    g_error.clear();
+    return wrap(owl::matmul_q8(a->tensor, wq->tensor, scales->tensor));
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+int owl_tensor_set_requires_grad(OwlTensor* t, int requires_grad) {
+  if (!check_tensor(t)) return -1;
+  try {
+    t->tensor.set_requires_grad(requires_grad != 0);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+OwlTensor* owl_cross_entropy(OwlTensor* logits, OwlTensor* labels, OwlTensor** dlogits) {
+  if (!check_tensor(logits) || !check_tensor(labels)) return nullptr;
+  try {
+    g_error.clear();
+    owl::Tensor d;
+    owl::Tensor loss = owl::cross_entropy(logits->tensor, labels->tensor, dlogits ? &d : nullptr);
+    if (dlogits) {
+      *dlogits = d.valid() ? wrap(d) : nullptr;
+    }
+    return wrap(loss);
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+int owl_sgd_step(OwlTensor* param, OwlTensor* grad, float lr, float weight_decay) {
+  if (!check_tensor(param) || !check_tensor(grad)) return -1;
+  try {
+    owl::sgd_step(param->tensor, grad->tensor, lr, weight_decay);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_adam_step(OwlTensor* param, OwlTensor* grad, OwlTensor* m, OwlTensor* v, int step,
+                  float lr, float beta1, float beta2, float eps, float weight_decay,
+                  float gscale) {
+  if (!check_tensor(param) || !check_tensor(grad) || !check_tensor(m) || !check_tensor(v)) {
+    return -1;
+  }
+  try {
+    owl::adam_step(param->tensor, grad->tensor, m->tensor, v->tensor, step, lr, beta1, beta2, eps,
+                   weight_decay, gscale);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_sum_squares(OwlTensor** ts, int n, float* out) {
+  if (!ts || n <= 0 || !out) return -1;
+  std::vector<owl::Tensor> v;
+  v.reserve(static_cast<std::size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    if (!check_tensor(ts[i])) return -1;
+    v.push_back(ts[i]->tensor);
+  }
+  try {
+    *out = owl::sum_squares(v);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_set_matmul_variant(const char* name) {
+  if (!name) {
+    set_error("null matmul variant");
+    return -1;
+  }
+  try {
+    owl::set_matmul_variant(name);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+const char* owl_matmul_variant(void) {
+  static thread_local std::string value;
+  value = owl::matmul_variant();
+  return value.c_str();
+}
+
+int owl_set_matmul_precision(const char* name) {
+  if (!name) {
+    set_error("null matmul precision");
+    return -1;
+  }
+  try {
+    owl::set_matmul_precision(name);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+const char* owl_matmul_precision(void) {
+  static thread_local std::string value;
+  value = owl::matmul_precision();
+  return value.c_str();
+}
+
+int owl_set_fp16_weight_cache(int enabled) {
+  owl::set_fp16_weight_cache(enabled != 0);
+  return 0;
+}
+
+int owl_set_fp16_grad_scale(float scale) {
+  try {
+    owl::set_fp16_grad_scale(scale);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+}  // extern "C"
+
+#define OWL_CAPI_TRY(check, expr)          if (!(check)) return nullptr;            try {                                      g_error.clear();                         return wrap(expr);                     } catch (const std::exception& e) {        set_error(e);                            return nullptr;                        }
+
+OwlTensor* owl_cross_entropy_masked(OwlTensor* logits, OwlTensor* labels, int valid_count) {
+  OWL_CAPI_TRY(check_tensor(logits) && check_tensor(labels),
+               owl::cross_entropy_masked(logits->tensor, labels->tensor, valid_count));
+}
+OwlTensor* owl_rms_norm(OwlTensor* x, OwlTensor* gamma, float eps) {
+  OWL_CAPI_TRY(check_tensor(x) && check_tensor(gamma), owl::rms_norm(x->tensor, gamma->tensor, eps));
+}
+OwlTensor* owl_rope(OwlTensor* x, int heads, int head_dim, int seq, float theta) {
+  OWL_CAPI_TRY(check_tensor(x), owl::rope(x->tensor, heads, head_dim, seq, theta));
+}
+OwlTensor* owl_silu_mul(OwlTensor* g, OwlTensor* u) {
+  OWL_CAPI_TRY(check_tensor(g) && check_tensor(u), owl::silu_mul(g->tensor, u->tensor));
+}
+OwlTensor* owl_heads_split(OwlTensor* x, int batch, int seq, int heads, int head_dim, int rep) {
+  OWL_CAPI_TRY(check_tensor(x), owl::heads_split(x->tensor, batch, seq, heads, head_dim, rep));
+}
+OwlTensor* owl_lora_linear(OwlTensor* x, OwlTensor* w16, OwlTensor* bias, OwlTensor* a,
+                           OwlTensor* b, float scale, int flags) {
+  OWL_CAPI_TRY(check_tensor(x) && check_tensor(w16) && check_tensor(a) && check_tensor(b),
+               owl::lora_linear(x->tensor, w16->tensor, bias ? &bias->tensor : nullptr,
+                                a->tensor, b->tensor, scale, (flags & 1) != 0));
+}
+
+OwlTensor* owl_gather_rows(OwlTensor* x, OwlTensor* idx) {
+  OWL_CAPI_TRY(check_tensor(x) && check_tensor(idx), owl::gather_rows(x->tensor, idx->tensor));
+}
+
+OwlQwenLayer* owl_qlayer_create(int hidden, int ffn, int heads, int kv_heads, float eps,
+                                float theta, float lora_scale, OwlTensor* const* tensors) {
+  if (!tensors) {
+    set_error("owl_qlayer_create: null tensor list");
+    return nullptr;
+  }
+  for (int i = 0; i < 15; ++i)
+    if (!check_tensor(tensors[i])) return nullptr;
+  try {
+    g_error.clear();
+    owl::QwenLayerWeights w;
+    owl::Tensor* slots[15] = {&w.ln1,  &w.ln2,        &w.w_qkv, &w.b_qkv, &w.w_o,
+                              &w.w_gu, &w.w_d,        &w.a_qkv, &w.b_qkv_lora, &w.a_o,
+                              &w.b_o,  &w.a_gu,       &w.b_gu,  &w.a_d,   &w.b_d};
+    for (int i = 0; i < 15; ++i) *slots[i] = tensors[i]->tensor;
+    auto* out = new OwlQwenLayer();
+    out->layer = std::make_unique<owl::QwenLayer>(hidden, ffn, heads, kv_heads, eps, theta,
+                                                  lora_scale, std::move(w));
+    return out;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+void owl_qlayer_destroy(OwlQwenLayer* layer) { delete layer; }
+
+namespace {
+owl::RowLayout row_layout(OwlTensor* t, const int* o) {
+  owl::RowLayout lay;
+  lay.data = t->tensor;
+  lay.M = o[0];
+  lay.pos_off = o[1];
+  lay.kend_off = o[2];
+  lay.qptr_off = o[3];
+  lay.qlist_off = o[4];
+  lay.kptr_off = o[5];
+  lay.klist_off = o[6];
+  return lay;
+}
+}  // namespace
+
+OwlTensor* owl_qlayer_forward(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* layout,
+                              const int* offsets, int store) {
+  OWL_CAPI_TRY(layer && layer->layer && offsets && check_tensor(h) && check_tensor(layout),
+               layer->layer->forward(h->tensor, row_layout(layout, offsets), store));
+}
+
+int owl_qlayer_backward(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* dh_out, OwlTensor* layout,
+                        const int* offsets, int need_dx, OwlTensor** dx) {
+  if (dx) *dx = nullptr;
+  if (!layer || !layer->layer || !offsets || !check_tensor(h) || !check_tensor(dh_out) ||
+      !check_tensor(layout))
+    return -1;
+  try {
+    g_error.clear();
+    owl::Tensor d = layer->layer->backward(h->tensor, dh_out->tensor,
+                                           row_layout(layout, offsets), need_dx != 0);
+    if (need_dx && dx) *dx = wrap(std::move(d));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_qlayer_drop(OwlQwenLayer* layer) {
+  if (!layer || !layer->layer) return -1;
+  layer->layer->drop();
+  return 0;
+}
+
+OwlTensor* owl_slice_rows(OwlTensor* x, int64_t start, int64_t count) {
+  OWL_CAPI_TRY(check_tensor(x), owl::slice_rows(x->tensor, start, count));
+}
+
+OwlTensor* owl_heads_merge(OwlTensor* x, int batch, int seq, int heads, int head_dim) {
+  OWL_CAPI_TRY(check_tensor(x), owl::heads_merge(x->tensor, batch, seq, heads, head_dim));
+}
+OwlTensor* owl_embedding(OwlTensor* table, OwlTensor* ids) {
+  OWL_CAPI_TRY(check_tensor(table) && check_tensor(ids), owl::embedding(table->tensor, ids->tensor));
+}
+
+int owl_tensor_backward_seed(OwlTensor* t, OwlTensor* seed) {
+  if (!check_tensor(t) || !check_tensor(seed)) return -1;
+  try {
+    if (t->tensor.shape() != seed->tensor.shape()) throw std::runtime_error("backward seed shape mismatch");
+    t->tensor.backward(seed->tensor);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+OwlTensor* owl_tensor_detach(OwlTensor* t, int requires_grad) {
+  if (!check_tensor(t)) return nullptr;
+  try {
+    owl::Tensor d = t->tensor.detached();
+    d.set_requires_grad(requires_grad != 0);
+    return wrap(d);
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+OwlTensor* owl_lora_add(OwlTensor* y, OwlTensor* ax, OwlTensor* b, float scale) {
+  OWL_CAPI_TRY(check_tensor(y) && check_tensor(ax) && check_tensor(b),
+               owl::lora_add(y->tensor, ax->tensor, b->tensor, scale));
+}
+
+int owl_context_reset_profile(OwlContext* ctx) {
+  if (!ctx || !ctx->ctx) return -1;
+  ctx->ctx->reset_profile();
+  return 0;
+}
+
+int owl_debug_dispatch(OwlContext* ctx, const char* shader, OwlTensor** ts, int n,
+                       const void* push, int push_size, uint32_t gx, uint32_t gy, uint32_t gz) {
+  if (!ctx || !shader || n < 0 || (n > 0 && !ts) || push_size < 0 || push_size > 256) return -1;
+  try {
+    std::vector<const owl::Buffer*> bufs;
+    for (int i = 0; i < n; ++i) {
+      if (!check_tensor(ts[i])) return -1;
+      bufs.push_back(ts[i]->tensor.buffer().get());
+    }
+    ctx->ctx->dispatch(shader, bufs, push, static_cast<std::uint32_t>(push_size), gx, gy, gz);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_context_memory(OwlContext* ctx, uint64_t* allocated, uint64_t* pooled) {
+  if (!ctx || !ctx->ctx) return -1;
+  if (allocated) *allocated = ctx->ctx->allocated_bytes();
+  if (pooled) *pooled = ctx->ctx->pooled_bytes();
+  return 0;
+}

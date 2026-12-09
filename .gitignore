@@ -1,0 +1,35 @@
+# Build directories
+build/
+build_*/
+out/
+
+# Compiled binaries & shader intermediates
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.spv
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local training outputs, adapters, GGUF exports, and logs
+adapter_owl/
+adapter_owl_*/
+*.gguf
+*.safetensors
+*.log
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+.DS_Store
+Thumbs.db

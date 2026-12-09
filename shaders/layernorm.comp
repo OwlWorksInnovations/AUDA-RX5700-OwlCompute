@@ -1,0 +1,61 @@
+#version 450
+
+// Row-wise layer normalisation.
+// x, y, xhat: [rows, cols] float32
+// gamma, beta: [cols] float32
+// rstd: [rows] float32 (inverse standard deviation)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(std430, binding = 2) readonly buffer Beta { float beta[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(std430, binding = 4) writeonly buffer XHat { float xhat[]; };
+layout(std430, binding = 5) writeonly buffer Rstd { float rstd[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+    float eps;
+} pc;
+
+shared float scratch[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols = uint(pc.cols);
+    const uint base = row * cols;
+
+    float local_sum = 0.0;
+    for (uint j = tid; j < cols; j += 256u) local_sum += x[base + j];
+    scratch[tid] = local_sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        barrier();
+    }
+    const float mean = scratch[0] / float(cols);
+    barrier();
+
+    float local_var = 0.0;
+    for (uint j = tid; j < cols; j += 256u) {
+        const float d = x[base + j] - mean;
+        local_var += d * d;
+    }
+    scratch[tid] = local_var;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        barrier();
+    }
+    const float inv_std = 1.0 / sqrt(scratch[0] / float(cols) + pc.eps);
+
+    for (uint j = tid; j < cols; j += 256u) {
+        const float xh = (x[base + j] - mean) * inv_std;
+        xhat[base + j] = xh;
+        y[base + j] = xh * gamma[j] + beta[j];
+    }
+    if (tid == 0u) rstd[row] = inv_std;
+}

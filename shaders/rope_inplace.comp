@@ -1,0 +1,40 @@
+#version 450
+
+// In-place rotary embedding (rotate-half, as rope.comp) on the first `heads`
+// heads of each row of a [rows, pitch] fp32 buffer: Qwen's q and k heads are
+// adjacent in the fused q/k/v output. Row r's position is pos[r] (the
+// layout buffer at pos_off); sign = -1 applies the inverse rotation (the
+// backward pass).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Lay { int lay[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int heads;
+    int dim;
+    int pitch;
+    int pos_off;
+    float theta;
+    float sign;
+} pc;
+
+void main() {
+    const int half_dim = pc.dim / 2;
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.rows * pc.heads * half_dim) return;
+    const int i = idx % half_dim;
+    const int h = (idx / half_dim) % pc.heads;
+    const int row = idx / (half_dim * pc.heads);
+    const float pos = float(lay[pc.pos_off + row]);
+    const float inv_freq = 1.0 / pow(pc.theta, float(2 * i) / float(pc.dim));
+    const float angle = pos * inv_freq;
+    const float c = cos(angle);
+    const float s = sin(angle) * pc.sign;
+    const int base = row * pc.pitch + h * pc.dim;
+    const float x1 = x[base + i];
+    const float x2 = x[base + i + half_dim];
+    x[base + i] = x1 * c - x2 * s;
+    x[base + i + half_dim] = x2 * c + x1 * s;
+}

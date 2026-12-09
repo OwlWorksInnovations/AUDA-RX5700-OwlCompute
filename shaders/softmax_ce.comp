@@ -1,0 +1,72 @@
+#version 450
+
+// Fused row-wise softmax cross entropy.
+// logits: [batch, classes] float
+// labels: [batch] int32
+// dlogits: [batch, classes] float, (softmax - onehot) * inv_norm
+// losses: [batch] float, -log(p_label) * inv_norm
+// Rows with label < 0 are ignored: zero loss and zero gradient.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Logits { float logits[]; };
+layout(std430, binding = 1) readonly buffer Labels { int labels[]; };
+layout(std430, binding = 2) writeonly buffer DLogits { float dlogits[]; };
+layout(std430, binding = 3) writeonly buffer Losses { float losses[]; };
+
+layout(push_constant) uniform Push {
+    int batch;
+    int classes;
+    float inv_norm;  // 1/batch, or 1/(number of labelled rows)
+} pc;
+
+shared float scratch[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.batch)) return;
+    const uint base = row * uint(pc.classes);
+    if (labels[row] < 0) {
+        for (uint j = tid; j < uint(pc.classes); j += 256u) dlogits[base + j] = 0.0;
+        if (tid == 0u) losses[row] = 0.0;
+        return;
+    }
+
+    float local_max = -3.402823466e+38;
+    for (uint j = tid; j < uint(pc.classes); j += 256u) {
+        local_max = max(local_max, logits[base + j]);
+    }
+    scratch[tid] = local_max;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] = max(scratch[tid], scratch[tid + stride]);
+        barrier();
+    }
+    const float row_max = scratch[0];
+    barrier();  // every wave must read the max before scratch is reused
+
+    float local_sum = 0.0;
+    for (uint j = tid; j < uint(pc.classes); j += 256u) {
+        local_sum += exp(logits[base + j] - row_max);
+    }
+    scratch[tid] = local_sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        barrier();
+    }
+    const float inv_sum = 1.0 / scratch[0];
+    const int label = labels[row];
+    const float inv_batch = pc.inv_norm;
+
+    for (uint j = tid; j < uint(pc.classes); j += 256u) {
+        const float p = exp(logits[base + j] - row_max) * inv_sum;
+        const float target = (int(j) == label) ? 1.0 : 0.0;
+        dlogits[base + j] = (p - target) * inv_batch;
+    }
+
+    if (tid == 0u) {
+        const float p_label = exp(logits[base + uint(label)] - row_max) * inv_sum;
+        losses[row] = -log(max(p_label, 1.0e-30)) * inv_batch;
+    }
+}

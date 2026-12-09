@@ -1,0 +1,184 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// LoRA weight gradients reduced over the M token rows:
+//   out[n * s_n + (16 rb + r) * s_r] (+)= alpha * sum_m Y[m, n] * Z[m, zoff(n) + 16 rb + r]
+// for r < 16, rb = workgroup z (rank block). Y [M, ldy] fp16 (YH = 1) or fp32,
+// columns [0, N); Z [M, ldz] fp32. zoff(n) = R * group(n): group(n) = n & 1
+// with PAIR (interleaved gate/up columns), else (n >= seg1) + (n >= seg2).
+//   dA = dax^T X:       Y = X,  Z = dax, R = all ranks (16 rb), out [R, N]
+//   dB = s dy^T (xA^T): Y = dy, Z = AX,  R = 16,                out [N, R]
+// Lane x of wave y owns the 8 columns n0 = 256 wgx + 8 x .. n0 + 7 and reads
+// them with one 16-byte load (two for fp32), so a wave streams 512 B (1 KB)
+// of a row: DRAM only reaches full speed on such runs. Z rows are staged in
+// LDS 64 at a time and read as broadcast vec4s: 16 ranks feed 128 FMAs (the
+// old kernel's 2 columns per thread made it LDS-bound). The 8 waves take
+// rows m = y mod 8 of the workgroup's chunk (workgroup y) and add their sums
+// through LDS at the end. With several chunks the sums go to
+// out + chunk * cstride and are added afterwards.
+// Host guarantees: N, seg1, seg2 multiples of 8; ldy a multiple of 8 (fp16)
+// or 4 (fp32); ldz a multiple of 4, <= 48; R a multiple of 16.
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+#ifndef YH
+#define YH 1
+#endif
+#ifndef PAIR
+#define PAIR 0
+#endif
+
+layout(std430, binding = 0) readonly buffer Y { uvec4 y4[]; };
+layout(std430, binding = 1) readonly buffer Z { vec4 z4[]; };
+layout(std430, binding = 2) buffer O { float o[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int ldy;
+    int ldz;
+    int R;
+    float alpha;
+    int chunk;
+    int s_n;
+    int s_r;
+    int seg1;
+    int seg2;
+    int cstride;
+    int accumulate;
+} pc;
+
+const int ZT = 64;  // Z rows staged per pass
+const int ZQ = 12;  // vec4 per staged Z row (ldz <= 48)
+#if YH
+const int YV = 1;   // uvec4 per lane per row
+const int EPV = 8;  // elements per uvec4
+#else
+const int YV = 2;
+const int EPV = 4;
+#endif
+shared vec4 zs[ZT * ZQ];
+shared float red[8 * 32 * 17];
+
+void to_float(const uvec4 v[YV], out float f[8]) {
+#if YH
+    vec2 p = unpackHalf2x16(v[0].x);
+    f[0] = p.x; f[1] = p.y;
+    p = unpackHalf2x16(v[0].y);
+    f[2] = p.x; f[3] = p.y;
+    p = unpackHalf2x16(v[0].z);
+    f[4] = p.x; f[5] = p.y;
+    p = unpackHalf2x16(v[0].w);
+    f[6] = p.x; f[7] = p.y;
+#else
+    f[0] = uintBitsToFloat(v[0].x); f[1] = uintBitsToFloat(v[0].y);
+    f[2] = uintBitsToFloat(v[0].z); f[3] = uintBitsToFloat(v[0].w);
+    f[4] = uintBitsToFloat(v[1].x); f[5] = uintBitsToFloat(v[1].y);
+    f[6] = uintBitsToFloat(v[1].z); f[7] = uintBitsToFloat(v[1].w);
+#endif
+}
+
+void main() {
+    const int lx = int(gl_LocalInvocationID.x);
+    const int wy = int(gl_LocalInvocationID.y);
+    const int tid = wy * 32 + lx;
+    const int n0 = int(gl_WorkGroupID.x) * 256 + lx * 8;
+    const bool live = n0 < pc.N;
+    const int rb = int(gl_WorkGroupID.z);
+    const int m_begin = int(gl_WorkGroupID.y) * pc.chunk;
+    const int m_end = min(pc.M, m_begin + pc.chunk);
+#if PAIR
+    const int zq0 = rb * 4;
+    const int zq1 = (pc.R >> 2) + rb * 4;
+#else
+    const int grp = (n0 >= pc.seg1 ? 1 : 0) + (n0 >= pc.seg2 ? 1 : 0);
+    const int zq0 = grp * (pc.R >> 2) + rb * 4;
+#endif
+    const int rowv = pc.ldy / EPV;
+    const int cv = live ? n0 / EPV : 0;
+    const int zrow4 = pc.ldz >> 2;
+
+    float acc[8][16];
+    [[unroll]] for (int j = 0; j < 8; ++j)
+        [[unroll]] for (int r = 0; r < 16; ++r) acc[j][r] = 0.0;
+
+    // Y two rows ahead (rows m, m + 8 of this wave), Z one tile ahead.
+    uvec4 ya[YV], yb[YV];
+    {
+        const int ma = min(m_begin + wy, pc.M - 1) * rowv + cv;
+        const int mb = min(m_begin + wy + 8, pc.M - 1) * rowv + cv;
+        [[unroll]] for (int v = 0; v < YV; ++v) {
+            ya[v] = y4[ma + v];
+            yb[v] = y4[mb + v];
+        }
+    }
+    vec4 zn[3];
+    [[unroll]] for (int k = 0; k < 3; ++k) {
+        const int idx = tid + 256 * k;
+        const int r = idx / ZQ, q = idx - r * ZQ;
+        zn[k] = (m_begin + r < m_end && q < zrow4) ? z4[(m_begin + r) * zrow4 + q] : vec4(0.0);
+    }
+
+    for (int mt = m_begin; mt < m_end; mt += ZT) {
+        barrier();  // the previous tile's readers are done
+        [[unroll]] for (int k = 0; k < 3; ++k) zs[tid + 256 * k] = zn[k];
+        barrier();
+        if (mt + ZT < m_end) {
+            [[unroll]] for (int k = 0; k < 3; ++k) {
+                const int idx = tid + 256 * k;
+                const int r = idx / ZQ, q = idx - r * ZQ;
+                zn[k] = (mt + ZT + r < m_end && q < zrow4) ? z4[(mt + ZT + r) * zrow4 + q]
+                                                           : vec4(0.0);
+            }
+        }
+        [[unroll]] for (int i = 0; i < ZT / 8; ++i) {
+            const int m = mt + 8 * i + wy;
+            if (m < m_end) {
+                float yf[8];
+                to_float(ya, yf);
+                ya = yb;
+                const int mn = min(m + 16, pc.M - 1) * rowv + cv;
+                [[unroll]] for (int v = 0; v < YV; ++v) yb[v] = y4[mn + v];
+                const int zr = (8 * i + wy) * ZQ;
+                vec4 za[4];
+                [[unroll]] for (int q = 0; q < 4; ++q) za[q] = zs[zr + zq0 + q];
+#if PAIR
+                vec4 zb[4];
+                [[unroll]] for (int q = 0; q < 4; ++q) zb[q] = zs[zr + zq1 + q];
+#endif
+                [[unroll]] for (int j = 0; j < 8; ++j) {
+                    [[unroll]] for (int q = 0; q < 4; ++q) {
+#if PAIR
+                        const vec4 zz = (j & 1) != 0 ? zb[q] : za[q];
+#else
+                        const vec4 zz = za[q];
+#endif
+                        acc[j][4 * q] += yf[j] * zz.x;
+                        acc[j][4 * q + 1] += yf[j] * zz.y;
+                        acc[j][4 * q + 2] += yf[j] * zz.z;
+                        acc[j][4 * q + 3] += yf[j] * zz.w;
+                    }
+                }
+            }
+        }
+    }
+
+    // Add the 8 waves' sums, one column of every lane (16 ranks) per round.
+    const int obase = int(gl_WorkGroupID.y) * pc.cstride;
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        barrier();
+        [[unroll]] for (int r = 0; r < 16; ++r) red[(wy * 32 + lx) * 17 + r] = acc[j][r];
+        barrier();
+        [[unroll]] for (int k = 0; k < 2; ++k) {
+            const int e = tid + 256 * k;
+            const int lane = e >> 4, r = e & 15;
+            float s = 0.0;
+            [[unroll]] for (int w = 0; w < 8; ++w) s += red[(w * 32 + lane) * 17 + r];
+            const int n = int(gl_WorkGroupID.x) * 256 + lane * 8 + j;
+            if (n < pc.N) {
+                const int idx = obase + n * pc.s_n + (rb * 16 + r) * pc.s_r;
+                const float v = pc.alpha * s;
+                o[idx] = pc.accumulate != 0 ? o[idx] + v : v;
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+#version 450
+
+// Rotary embedding (rotate-half, as rope_inplace.comp) of the q and k heads
+// of the fused q/k/v projection, written as fp16 for the attention kernels:
+// x [rows, pitch] fp32 (pre-RoPE) -> y [rows, pitch] fp16, where the first
+// `heads` heads of 128 dims are rotated and the rest of the row (v) is
+// copied. Row r's position is pos[r] (the layout buffer at pos_off). One
+// thread per (row, head, i < 64): dims i and i + 64.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Lay { int lay[]; };
+layout(std430, binding = 2) writeonly buffer Y { uint y[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int heads;      // rotated heads (q + k)
+    int all_heads;  // heads per row (q + k + v)
+    int pitch;      // floats (= halfs) per row
+    int pos_off;
+    float theta;
+} pc;
+
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.rows * pc.all_heads * 32) return;
+    // Pairs of dims (2i, 2i+1) and (64+2i, 64+2i+1): i < 32.
+    const int i = idx & 31;
+    const int h = (idx >> 5) % pc.all_heads;
+    const int row = (idx >> 5) / pc.all_heads;
+    const int base = row * pc.pitch + h * 128;
+    const vec2 a = vec2(x[base + 2 * i], x[base + 2 * i + 1]);
+    const vec2 b = vec2(x[base + 64 + 2 * i], x[base + 64 + 2 * i + 1]);
+    vec2 ra = a, rb = b;
+    if (h < pc.heads) {
+        const float pos = float(lay[pc.pos_off + row]);
+        const vec2 inv_freq = vec2(1.0 / pow(pc.theta, float(4 * i) / 128.0),
+                                   1.0 / pow(pc.theta, float(4 * i + 2) / 128.0));
+        const vec2 ang = pos * inv_freq;
+        const vec2 c = cos(ang);
+        const vec2 s = sin(ang);
+        ra = a * c - b * s;
+        rb = b * c + a * s;
+    }
+    y[(base >> 1) + i] = packHalf2x16(ra);
+    y[(base >> 1) + 32 + i] = packHalf2x16(rb);
+}

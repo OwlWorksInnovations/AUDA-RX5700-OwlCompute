@@ -1,0 +1,17 @@
+#version 450
+
+// SwiGLU gate: y = silu(g) * u, silu(g) = g * sigmoid(g).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer U { float u[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push { int n; } pc;
+
+void main() {
+    const int i = int(gl_GlobalInvocationID.x);
+    if (i >= pc.n) return;
+    const float gv = g[i];
+    y[i] = gv / (1.0 + exp(-gv)) * u[i];
+}

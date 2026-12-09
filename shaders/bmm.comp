@@ -1,0 +1,63 @@
+#version 450
+
+// Batched matmul C[b] = op(A)[b] * op(B)[b], 16x16 tiled.
+// A: [batch, M, K] contiguous (or [batch, K, M] if transA).
+// B: [batch, K, N] (or [batch, N, K] if transB).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int batch;
+    int M;
+    int N;
+    int K;
+    int transA;
+    int transB;
+} pc;
+
+shared float tile_a[16][17];
+shared float tile_b[16][17];
+
+void main() {
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int batch = int(gl_WorkGroupID.z);
+    if (batch >= pc.batch) return;
+    const int col = int(gl_WorkGroupID.x) * 16 + tx;
+    const int row = int(gl_WorkGroupID.y) * 16 + ty;
+    const int a_off = batch * pc.M * pc.K;
+    const int b_off = batch * pc.K * pc.N;
+    const int c_off = batch * pc.M * pc.N;
+
+    float acc = 0.0;
+    for (int k0 = 0; k0 < pc.K; k0 += 16) {
+        const int kk_a = k0 + tx;
+        const int kk_b = k0 + ty;
+
+        float av = 0.0;
+        if (row < pc.M && kk_a < pc.K) {
+            av = pc.transA == 0 ? a[a_off + row * pc.K + kk_a]
+                                : a[a_off + kk_a * pc.M + row];
+        }
+        tile_a[ty][tx] = av;
+
+        float bv = 0.0;
+        if (col < pc.N && kk_b < pc.K) {
+            bv = pc.transB == 0 ? b[b_off + kk_b * pc.N + col]
+                                : b[b_off + col * pc.K + kk_b];
+        }
+        tile_b[ty][tx] = bv;
+
+        barrier();
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            acc = fma(tile_a[ty][k], tile_b[k][tx], acc);
+        }
+        barrier();
+    }
+
+    if (row < pc.M && col < pc.N) c[c_off + row * pc.N + col] = acc;
+}

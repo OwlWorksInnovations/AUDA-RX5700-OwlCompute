@@ -1,0 +1,73 @@
+#version 450
+
+// C[M,N] = alpha * A[M,K] * op(B) for N <= 16 (LoRA rank), tiled through
+// shared memory. A workgroup covers 64 rows and one K chunk (workgroup y);
+// each thread owns one output column and 4 rows. With several chunks the
+// partial sums go to out[chunk][M][N] and are summed afterwards.
+// op(B) = B^T with B [N,K] when trans_b, else B [K,N].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int trans_b;
+    float alpha;
+    int chunk;
+} pc;
+
+const int TM = 64;
+const int TK = 32;
+shared float As[TM][TK + 1];
+shared float Bs[TK][16];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int n = tid & 15;
+    const int rg = tid >> 4;
+    const int m0 = int(gl_WorkGroupID.x) * TM;
+    const int k0 = int(gl_WorkGroupID.y) * pc.chunk;
+    const int k1 = min(pc.K, k0 + pc.chunk);
+    const int K = pc.K;
+    const int N = pc.N;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    for (int kt = k0; kt < k1; kt += TK) {
+        for (int i = 0; i < 8; ++i) {
+            const int idx = tid + i * 256;
+            const int r = idx >> 5;
+            const int kk = idx & 31;
+            const int m = m0 + r;
+            const int k = kt + kk;
+            As[r][kk] = (m < pc.M && k < k1) ? a[m * K + k] : 0.0;
+        }
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 256;
+            const int kk = idx >> 4;
+            const int nn = idx & 15;
+            const int k = kt + kk;
+            float v = 0.0;
+            if (nn < N && k < k1) v = pc.trans_b != 0 ? b[nn * K + k] : b[k * N + nn];
+            Bs[kk][nn] = v;
+        }
+        barrier();
+        for (int kk = 0; kk < TK; ++kk) {
+            const float bv = Bs[kk][n];
+            acc0 += As[rg * 4 + 0][kk] * bv;
+            acc1 += As[rg * 4 + 1][kk] * bv;
+            acc2 += As[rg * 4 + 2][kk] * bv;
+            acc3 += As[rg * 4 + 3][kk] * bv;
+        }
+        barrier();
+    }
+    if (n >= N) return;
+    const int base = int(gl_WorkGroupID.y) * pc.M;
+    const int m = m0 + rg * 4;
+    if (m + 0 < pc.M) c[(base + m + 0) * N + n] = pc.alpha * acc0;
+    if (m + 1 < pc.M) c[(base + m + 1) * N + n] = pc.alpha * acc1;
+    if (m + 2 < pc.M) c[(base + m + 2) * N + n] = pc.alpha * acc2;
+    if (m + 3 < pc.M) c[(base + m + 3) * N + n] = pc.alpha * acc3;
+}

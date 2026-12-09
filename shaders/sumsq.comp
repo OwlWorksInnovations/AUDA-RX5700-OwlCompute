@@ -1,0 +1,36 @@
+#version 450
+
+// Partial sum of squares of one tensor for the gradient norm:
+//   out[slot * 64 + wg] = sum of x[i]^2 over workgroup wg's grid-strided part
+// (dispatched with exactly 64 workgroups per tensor).
+// With slot < 0 it is the final pass: one workgroup sums x[0..n) into out[0].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) buffer Out { float outv[]; };
+
+layout(push_constant) uniform Push {
+    int n;
+    int slot;
+} pc;
+
+shared float red[256];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int wg = int(gl_WorkGroupID.x);
+    const int stride = int(gl_NumWorkGroups.x) * 256;
+    float s = 0.0;
+    if (pc.slot < 0) {
+        for (int i = tid; i < pc.n; i += 256) s += x[i];
+    } else {
+        for (int i = wg * 256 + tid; i < pc.n; i += stride) s += x[i] * x[i];
+    }
+    red[tid] = s;
+    barrier();
+    for (int w = 128; w > 0; w >>= 1) {
+        if (tid < w) red[tid] += red[tid + w];
+        barrier();
+    }
+    if (tid == 0) outv[pc.slot < 0 ? 0 : pc.slot * 64 + wg] = red[0];
+}

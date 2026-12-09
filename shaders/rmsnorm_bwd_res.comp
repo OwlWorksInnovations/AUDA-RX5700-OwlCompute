@@ -1,0 +1,79 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// RMSNorm input gradient (gamma frozen) plus a residual gradient:
+// g = dy * gamma, xh = x * rstd, dx = rstd * (g - xh * mean(g * xh)) + res.
+// Fast path (cols % 4 == 0 && cols <= 2048): vec4 loads/stores, single-pass
+// register caching of x and dy*gamma, subgroupAdd reduction (1 barrier).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(std430, binding = 1) readonly buffer Gamma4 { vec4 g4[]; };
+layout(std430, binding = 2) readonly buffer Rstd { float rstd[]; };
+layout(std430, binding = 3) readonly buffer DY { float dy[]; };
+layout(std430, binding = 3) readonly buffer DY4 { vec4 dy4[]; };
+layout(std430, binding = 4) readonly buffer Res { float res[]; };
+layout(std430, binding = 4) readonly buffer Res4 { vec4 res4[]; };
+layout(std430, binding = 5) writeonly buffer DX { float dx[]; };
+layout(std430, binding = 5) writeonly buffer DX4 { vec4 dx4[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+} pc;
+
+shared float scratch[16];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols = uint(pc.cols);
+    const float r = rstd[row];
+
+    if ((cols & 3u) == 0u && cols <= 2048u) {
+        const uint cols4 = cols >> 2;
+        const uint base4 = row * cols4;
+        vec4 xv[4];
+        vec4 gv[4];
+        float s = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint j = tid + k * 128u;
+            if (j < cols4) {
+                const vec4 xj = x4[base4 + j];
+                const vec4 gj = dy4[base4 + j] * g4[j];
+                xv[k] = xj;
+                gv[k] = gj;
+                s += dot(gj, xj);
+            }
+        }
+        s *= r;
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) scratch[gl_SubgroupID] = s;
+        barrier();
+        float total = 0.0;
+        for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) total += scratch[sg];
+        const float rm = r * (total / float(cols));
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint j = tid + k * 128u;
+            if (j < cols4) {
+                dx4[base4 + j] = r * (gv[k] - xv[k] * rm) + res4[base4 + j];
+            }
+        }
+        return;
+    }
+
+    const uint base = row * cols;
+    float s = 0.0;
+    for (uint j = tid; j < cols; j += 128u) s += dy[base + j] * gamma[j] * x[base + j] * r;
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0u) scratch[gl_SubgroupID] = s;
+    barrier();
+    float total = 0.0;
+    for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) total += scratch[sg];
+    const float m = total / float(cols);
+    for (uint j = tid; j < cols; j += 128u)
+        dx[base + j] = r * (dy[base + j] * gamma[j] - x[base + j] * r * m) + res[base + j];
+}

@@ -1,0 +1,22 @@
+#version 450
+
+// out[r, :] = float(table[ids[r], :]); table is float16 [vocab, cols], cols even.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Table { uint table[]; };
+layout(std430, binding = 1) readonly buffer Ids { int ids[]; };
+layout(std430, binding = 2) writeonly buffer Out { vec2 outv[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+} pc;
+
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    const int half_cols = pc.cols / 2;
+    if (idx >= pc.rows * half_cols) return;
+    const int r = idx / half_cols;
+    const int c = idx % half_cols;
+    outv[idx] = unpackHalf2x16(table[ids[r] * half_cols + c]);
+}

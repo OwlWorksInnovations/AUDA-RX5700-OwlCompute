@@ -1,0 +1,143 @@
+#pragma once
+
+#include <stdint.h>
+
+#if defined(_WIN32)
+#if defined(OWLCOMPUTE_BUILD)
+#define OWL_API __declspec(dllexport)
+#else
+#define OWL_API __declspec(dllimport)
+#endif
+#else
+#define OWL_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct OwlContext OwlContext;
+typedef struct OwlTensor OwlTensor;
+
+enum OwlDType {
+  OWL_FLOAT32 = 0,
+  OWL_INT32 = 1,
+  OWL_FLOAT16 = 2,
+  OWL_INT8 = 3,
+};
+
+OWL_API const char* owl_version(void);
+OWL_API const char* owl_last_error(void);
+
+OWL_API OwlContext* owl_context_create(void);
+OWL_API void owl_context_destroy(OwlContext* ctx);
+OWL_API const char* owl_device_name(OwlContext* ctx);
+OWL_API const char* owl_device_uuid(OwlContext* ctx);
+OWL_API int owl_context_flush(OwlContext* ctx);
+// Submit recorded work without waiting (see Context::submit).
+OWL_API int owl_context_submit(OwlContext* ctx);
+// Device memory held in blocks (live + pooled) and the pooled part, in bytes.
+OWL_API int owl_context_memory(OwlContext* ctx, uint64_t* allocated, uint64_t* pooled);
+// Clear the per-kernel profile (OWL_PROFILE) collected so far.
+OWL_API int owl_context_reset_profile(OwlContext* ctx);
+// Debug/benchmark hook: dispatch an embedded shader by name on n tensors
+// (bindings 0..n-1) with raw push constants. No checks beyond buffer validity.
+OWL_API int owl_debug_dispatch(OwlContext* ctx, const char* shader, OwlTensor** ts, int n,
+                               const void* push, int push_size, uint32_t gx, uint32_t gy,
+                               uint32_t gz);
+OWL_API double owl_last_gpu_ms(OwlContext* ctx);
+
+OWL_API OwlTensor* owl_tensor_create(OwlContext* ctx, const int64_t* shape, int ndim,
+                                     int dtype, int requires_grad);
+OWL_API OwlTensor* owl_tensor_from_host(OwlContext* ctx, const int64_t* shape, int ndim,
+                                        int dtype, const void* data, int requires_grad);
+OWL_API OwlTensor* owl_tensor_zeros(OwlContext* ctx, const int64_t* shape, int ndim, int dtype,
+                                    int requires_grad);
+OWL_API void owl_tensor_destroy(OwlTensor* t);
+OWL_API int owl_tensor_ndim(const OwlTensor* t);
+OWL_API int owl_tensor_shape(const OwlTensor* t, int64_t* out, int max_dims);
+OWL_API int64_t owl_tensor_numel(const OwlTensor* t);
+OWL_API int owl_tensor_dtype(const OwlTensor* t);
+OWL_API int owl_tensor_requires_grad(const OwlTensor* t);
+OWL_API int owl_tensor_upload(OwlTensor* t, const void* data, uint64_t bytes);
+OWL_API int owl_tensor_download(const OwlTensor* t, void* data, uint64_t bytes);
+OWL_API int owl_tensor_zero_grad(OwlTensor* t);
+OWL_API int owl_tensor_backward(OwlTensor* t);
+// Backward from t with an explicit upstream gradient (same shape as t).
+OWL_API int owl_tensor_backward_seed(OwlTensor* t, OwlTensor* seed);
+// New tensor sharing t's storage with no autograd history (a fresh leaf).
+OWL_API OwlTensor* owl_tensor_detach(OwlTensor* t, int requires_grad);
+OWL_API OwlTensor* owl_tensor_grad(OwlTensor* t);
+OWL_API int owl_tensor_fill(OwlTensor* t, float value);
+
+OWL_API OwlTensor* owl_matmul(OwlTensor* a, OwlTensor* b, int trans_a, int trans_b);
+OWL_API OwlTensor* owl_bias_add(OwlTensor* x, OwlTensor* bias);
+OWL_API OwlTensor* owl_bias_relu(OwlTensor* x, OwlTensor* bias);
+OWL_API OwlTensor* owl_relu(OwlTensor* x);
+OWL_API OwlTensor* owl_sum_rows(OwlTensor* x);
+OWL_API OwlTensor* owl_add(OwlTensor* a, OwlTensor* b);
+OWL_API OwlTensor* owl_mul(OwlTensor* a, OwlTensor* b);
+OWL_API OwlTensor* owl_scale(OwlTensor* x, float factor);
+OWL_API OwlTensor* owl_bmm(OwlTensor* a, OwlTensor* b, int trans_b);
+OWL_API OwlTensor* owl_softmax(OwlTensor* x, int causal, int seq, float scale);
+OWL_API OwlTensor* owl_layer_norm(OwlTensor* x, OwlTensor* gamma, OwlTensor* beta, float eps);
+OWL_API OwlTensor* owl_gelu(OwlTensor* x);
+OWL_API OwlTensor* owl_reshape(OwlTensor* x, const int64_t* shape, int ndim);
+OWL_API OwlTensor* owl_cast(OwlTensor* x, int dtype);
+
+/* Matmul kernel and precision selection (process-wide). Return 0 on success.
+ * variant: "auto", "tiled16", "reg32", "reg64", "reg128".
+ * precision: "fp32", "fp16", "fp16p", "fp16p128" (see README, mixed precision).
+ * The getters return a pointer valid until the next call to the same getter. */
+OWL_API int owl_set_matmul_variant(const char* name);
+OWL_API const char* owl_matmul_variant(void);
+OWL_API int owl_set_matmul_precision(const char* name);
+OWL_API const char* owl_matmul_precision(void);
+OWL_API int owl_set_fp16_grad_scale(float scale);
+/* FP16 weight cache for mixed precision (default on). */
+OWL_API int owl_set_fp16_weight_cache(int enabled);
+OWL_API OwlTensor* owl_matmul_q8(OwlTensor* a, OwlTensor* wq, OwlTensor* scales);
+OWL_API int owl_tensor_set_requires_grad(OwlTensor* t, int requires_grad);
+OWL_API OwlTensor* owl_cross_entropy(OwlTensor* logits, OwlTensor* labels, OwlTensor** dlogits);
+OWL_API OwlTensor* owl_cross_entropy_masked(OwlTensor* logits, OwlTensor* labels, int valid_count);
+OWL_API OwlTensor* owl_rms_norm(OwlTensor* x, OwlTensor* gamma, float eps);
+OWL_API OwlTensor* owl_rope(OwlTensor* x, int heads, int head_dim, int seq, float theta);
+OWL_API OwlTensor* owl_silu_mul(OwlTensor* g, OwlTensor* u);
+OWL_API OwlTensor* owl_heads_split(OwlTensor* x, int batch, int seq, int heads, int head_dim, int rep);
+OWL_API OwlTensor* owl_heads_merge(OwlTensor* x, int batch, int seq, int heads, int head_dim);
+// flags bit 0: skip the output GEMM (graph only, see owl::lora_linear).
+OWL_API OwlTensor* owl_lora_linear(OwlTensor* x, OwlTensor* w16, OwlTensor* bias, OwlTensor* a,
+                                   OwlTensor* b, float scale, int flags);
+OWL_API OwlTensor* owl_slice_rows(OwlTensor* x, int64_t start, int64_t count);
+OWL_API OwlTensor* owl_gather_rows(OwlTensor* x, OwlTensor* idx);
+
+// Fused Qwen2 decoder layer with LoRA (owl/qwen_layer.hpp). tensors (15):
+// ln1, ln2, w_qkv, b_qkv, w_o, w_gu, w_d, a_qkv, b_qkv_lora, a_o, b_o, a_gu,
+// b_gu, a_d, b_d. The layer keeps references to them.
+typedef struct OwlQwenLayer OwlQwenLayer;
+OWL_API OwlQwenLayer* owl_qlayer_create(int hidden, int ffn, int heads, int kv_heads, float eps,
+                                        float theta, float lora_scale, OwlTensor* const* tensors);
+OWL_API void owl_qlayer_destroy(OwlQwenLayer* layer);
+// Row layout (owl::RowLayout): an int32 tensor plus 7 ints: M, pos_off,
+// kend_off, qptr_off, qlist_off, kptr_off, klist_off.
+// store: activations kept for backward (owl::QwenLayer::forward levels 0-3).
+OWL_API OwlTensor* owl_qlayer_forward(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* layout,
+                                      const int* offsets, int store);
+// Accumulates the LoRA gradients into the parameters; *dx receives d(input)
+// when need_dx (else NULL). Returns 0 on success.
+OWL_API int owl_qlayer_backward(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* dh_out,
+                                OwlTensor* layout, const int* offsets, int need_dx,
+                                OwlTensor** dx);
+OWL_API int owl_qlayer_drop(OwlQwenLayer* layer);
+OWL_API OwlTensor* owl_embedding(OwlTensor* table, OwlTensor* ids);
+OWL_API OwlTensor* owl_lora_add(OwlTensor* y, OwlTensor* ax, OwlTensor* b, float scale);
+OWL_API int owl_sgd_step(OwlTensor* param, OwlTensor* grad, float lr, float weight_decay);
+OWL_API int owl_adam_step(OwlTensor* param, OwlTensor* grad, OwlTensor* m, OwlTensor* v,
+                          int step, float lr, float beta1, float beta2, float eps,
+                          float weight_decay, float gscale);
+// Sum of squares over n float32 tensors, written to *out.
+OWL_API int owl_sum_squares(OwlTensor** ts, int n, float* out);
+
+#ifdef __cplusplus
+}
+#endif

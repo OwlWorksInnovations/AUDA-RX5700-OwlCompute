@@ -1,0 +1,141 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Block-sparse flash attention backward, key side: dV = P^T dO and dK =
+// dS^T Q from the P / dS blocks attn_bwd_qs stored (no recompute).
+// Packed fp16 (v_pk_fmac_f16) inner products folded to fp32 every 16-row chunk.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QKV { uvec4 qkv[]; };   // fp16 [M, ld]
+layout(std430, binding = 1) readonly buffer DO { uvec4 dov[]; };    // fp16 [M, H*128]
+layout(std430, binding = 2) readonly buffer PSt { uvec4 pst[]; };   // fp16 P / dS blocks
+layout(std430, binding = 3) readonly buffer Lay { int lay[]; };
+layout(std430, binding = 4) writeonly buffer DK { vec4 dk4[]; };
+layout(std430, binding = 5) writeonly buffer DV { vec4 dv4[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int H;
+    int ld;        // qkv row pitch (halfs)
+    int ptr_off;   // kptr
+    int list_off;  // klist
+    int npairs;
+    float dk_scale;
+    float dv_scale;
+} pc;
+
+shared uvec2 pds[2][512];
+shared uvec4 oq[2][512];
+
+int tid, ld8, do8, qc8;
+
+void load_chunk(int pblk, int q0, int c, out uvec4 a, out uvec4 b, out uvec4 cc) {
+    const int which = tid >> 7;
+    const int rem = tid & 127;
+    a = pst[(pblk + which) * 512 + (c * 16 + (rem >> 3)) * 8 + (rem & 7)];
+    const int q = q0 + c * 16 + (tid >> 4);
+    b = uvec4(0u);
+    cc = uvec4(0u);
+    if (q < pc.M) {
+        b = dov[q * do8 + qc8 + (tid & 15)];
+        cc = qkv[q * ld8 + qc8 + (tid & 15)];
+    }
+}
+
+void store_chunk(int buf, uvec4 a, uvec4 b, uvec4 cc) {
+    const int which = tid >> 7;
+    const int rem = tid & 127;
+    const int o = which * 256 + (rem >> 3) * 16 + (rem & 7) * 2;
+    pds[buf][o] = a.xy;
+    pds[buf][o + 1] = a.zw;
+    oq[buf][tid] = b;
+    oq[buf][256 + tid] = cc;
+}
+
+void main() {
+    tid = int(gl_LocalInvocationID.x);
+    const int nz = pc.M >> 30;
+    const int tk = tid & 15;
+    const int td = tid >> 4;
+    const int kb = int(gl_WorkGroupID.x);
+    const int h = int(gl_WorkGroupID.y);
+    const int k0 = kb * 64;
+    ld8 = pc.ld >> 3;
+    do8 = (pc.H * 128) >> 3;
+    qc8 = h * 16;
+
+    float dv[4][8];
+    float dk[4][8];
+    [[unroll]] for (int j = 0; j < 4; ++j)
+        [[unroll]] for (int e = 0; e < 8; ++e) {
+            dv[j][e] = 0.0;
+            dk[j][e] = 0.0;
+        }
+
+    const int pb = lay[pc.ptr_off + kb];
+    const int pe = lay[pc.ptr_off + kb + 1];
+    const int nchunks = (pe - pb) * 4;
+    uvec4 ra, rb, rc;
+    load_chunk((h * pc.npairs + pb) * 2, k0, 0, ra, rb, rc);
+    store_chunk(0, ra, rb, rc);
+    barrier();
+    for (int n = 0; n < nchunks; ++n) {
+        if (n + 1 < nchunks) {
+            const int pi = (n + 1) >> 2;
+            load_chunk((h * pc.npairs + pb + pi) * 2, k0 + pi * 64, (n + 1) & 3, ra, rb, rc);
+        }
+        const int buf = n & 1;
+        uint dvp[4][4];
+        uint dkp[4][4];
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            [[unroll]] for (int w = 0; w < 4; ++w) {
+                dvp[j][w] = 0u;
+                dkp[j][w] = 0u;
+            }
+        for (int r = 0; r < 16 + nz; r += 4) {
+            [[unroll]] for (int rr = 0; rr < 4; ++rr) {
+                const int row = r + rr;
+                const uvec2 p2 = pds[buf][row * 16 + tk];
+                const uvec2 s2 = pds[buf][256 + row * 16 + tk];
+                const uvec4 o = oq[buf][row * 16 + td];
+                const uvec4 qv = oq[buf][256 + row * 16 + td];
+                const f16vec2 p01 = unpackFloat2x16(p2.x);
+                const f16vec2 p23 = unpackFloat2x16(p2.y);
+                const f16vec2 s01 = unpackFloat2x16(s2.x);
+                const f16vec2 s23 = unpackFloat2x16(s2.y);
+                const f16vec2 pv[4] = f16vec2[4](p01.xx, p01.yy, p23.xx, p23.yy);
+                const f16vec2 sv[4] = f16vec2[4](s01.xx, s01.yy, s23.xx, s23.yy);
+                [[unroll]] for (int w = 0; w < 4; ++w) {
+                    const f16vec2 ox = unpackFloat2x16(o[w]);
+                    const f16vec2 qx = unpackFloat2x16(qv[w]);
+                    [[unroll]] for (int j = 0; j < 4; ++j) {
+                        dvp[j][w] = packFloat2x16(fma(pv[j], ox, unpackFloat2x16(dvp[j][w])));
+                        dkp[j][w] = packFloat2x16(fma(sv[j], qx, unpackFloat2x16(dkp[j][w])));
+                    }
+                }
+            }
+        }
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            [[unroll]] for (int w = 0; w < 4; ++w) {
+                const vec2 vd = vec2(unpackFloat2x16(dvp[j][w]));
+                const vec2 kd = vec2(unpackFloat2x16(dkp[j][w]));
+                dv[j][2 * w] += vd.x;
+                dv[j][2 * w + 1] += vd.y;
+                dk[j][2 * w] += kd.x;
+                dk[j][2 * w + 1] += kd.y;
+            }
+        if (n + 1 < nchunks) store_chunk(buf ^ 1, ra, rb, rc);
+        barrier();
+    }
+    const int ocols = pc.H * 128;
+    [[unroll]] for (int j = 0; j < 4; ++j) {
+        const int key = k0 + tk + 16 * j;
+        if (key >= pc.M) continue;
+        const int e = (key * ocols + h * 128 + 8 * td) >> 2;
+        dk4[e] = vec4(dk[j][0], dk[j][1], dk[j][2], dk[j][3]) * pc.dk_scale;
+        dk4[e + 1] = vec4(dk[j][4], dk[j][5], dk[j][6], dk[j][7]) * pc.dk_scale;
+        dv4[e] = vec4(dv[j][0], dv[j][1], dv[j][2], dv[j][3]) * pc.dv_scale;
+        dv4[e + 1] = vec4(dv[j][4], dv[j][5], dv[j][6], dv[j][7]) * pc.dv_scale;
+    }
+}

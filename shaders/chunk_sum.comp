@@ -1,0 +1,41 @@
+#version 450
+
+// O[m * ldo + o_col + n] = sum_c P[(c * M + m) * N + n]  (split-K partials).
+// A thread sums 4 consecutive elements (N % 4 == 0) over all chunks, four
+// chunks per step with independent loads (one load in flight per thread
+// made this latency-bound: ~20-70 us for 1-3 MB).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer P { vec4 p4[]; };
+layout(std430, binding = 1) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int chunks;
+    int ldo;
+    int o_col;
+} pc;
+
+void main() {
+    const int e4 = int(gl_GlobalInvocationID.x);
+    const int t4 = pc.M * pc.N / 4;  // vec4 per chunk
+    if (e4 >= t4) return;
+    vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+    int c = 0;
+    for (; c + 4 <= pc.chunks; c += 4) {
+        s0 += p4[c * t4 + e4];
+        s1 += p4[(c + 1) * t4 + e4];
+        s2 += p4[(c + 2) * t4 + e4];
+        s3 += p4[(c + 3) * t4 + e4];
+    }
+    for (; c < pc.chunks; ++c) s0 += p4[c * t4 + e4];
+    const vec4 s = (s0 + s1) + (s2 + s3);
+    const int e = e4 * 4;
+    const int m = e / pc.N;
+    const int base = m * pc.ldo + pc.o_col + (e - m * pc.N);
+    o[base] = s.x;
+    o[base + 1] = s.y;
+    o[base + 2] = s.z;
+    o[base + 3] = s.w;
+}

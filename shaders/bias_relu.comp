@@ -1,0 +1,26 @@
+#version 450
+
+// Fused y = relu(x + bias). Also writes the pre-activation z so the backward
+// pass can reuse it as the ReLU mask source without recomputing x + bias.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 2) writeonly buffer Z { float z[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+} pc;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    const uint n = uint(pc.rows) * uint(pc.cols);
+    if (idx < n) {
+        const float v = x[idx] + bias[idx % uint(pc.cols)];
+        z[idx] = v;
+        y[idx] = v > 0.0 ? v : 0.0;
+    }
+}

@@ -1,0 +1,143 @@
+#version 450
+
+// C[M,N] = op(A)[M,K] * op(B)[K,N], fp32.
+// 128x128 workgroup tile, 16x16 threads, 8x8 outputs per thread laid out as
+// a 2x2 grid of 4x4 blocks (rows ty*4 and 64+ty*4, cols tx*4 and 64+tx*4) so
+// shared-memory reads are vec4 and conflict-free. 4 vec4 reads feed 64 FMAs.
+// A is kept k-major in shared memory. transA: A stored [K,M]; transB: B [N,K].
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 b4[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int transA;
+    int transB;
+    int strideA;
+    int strideB;
+    int strideC;
+} pc;
+
+const int BM = 128;
+const int BN = 128;
+const int BK = 8;
+
+shared vec4 tile_a[2][BK][BM / 4];
+shared vec4 tile_b[2][BK][BN / 4];
+
+// Batched: workgroup z selects batch element z; strideA/B/C are per-batch
+// element offsets (0 for a plain matmul).
+int offA, offB, offC;
+
+float ld_a(int i) { return a4[i >> 2][i & 3]; }
+float ld_b(int i) { return b4[i >> 2][i & 3]; }
+
+// Four consecutive elements of a row-major [rows, cols] matrix starting at
+// (r, c0), zero-padded outside the matrix. Uses one vec4 load when aligned.
+vec4 load4a(int r, int c0, int rows, int cols) {
+    if (r >= rows) return vec4(0.0);
+    const int base = offA + r * cols + c0;
+    if ((cols & 3) == 0 && (offA & 3) == 0 && c0 + 3 < cols) return a4[base >> 2];
+    vec4 v = vec4(0.0);
+    for (int q = 0; q < 4; ++q) if (c0 + q < cols) v[q] = ld_a(base + q);
+    return v;
+}
+vec4 load4b(int r, int c0, int rows, int cols) {
+    if (r >= rows) return vec4(0.0);
+    const int base = offB + r * cols + c0;
+    if ((cols & 3) == 0 && (offB & 3) == 0 && c0 + 3 < cols) return b4[base >> 2];
+    vec4 v = vec4(0.0);
+    for (int q = 0; q < 4; ++q) if (c0 + q < cols) v[q] = ld_b(base + q);
+    return v;
+}
+
+// Each thread stages 4 elements of A and 4 of B per k-slice along the stored
+// layout's contiguous dimension.
+//   A [M,K]: row tid/2, k (tid&1)*4     A^T [K,M]: k tid/32, m (tid&31)*4
+//   B [K,N]: k tid/32, n (tid&31)*4     B^T [N,K]: n tid/2, k (tid&1)*4
+void fetch(int k0, int tid, int block_row, int block_col, out vec4 ra, out vec4 rb) {
+    ra = pc.transA == 0 ? load4a(block_row + (tid >> 1), k0 + (tid & 1) * 4, pc.M, pc.K)
+                        : load4a(k0 + (tid >> 5), block_row + (tid & 31) * 4, pc.K, pc.M);
+    rb = pc.transB == 0 ? load4b(k0 + (tid >> 5), block_col + (tid & 31) * 4, pc.K, pc.N)
+                        : load4b(block_col + (tid >> 1), k0 + (tid & 1) * 4, pc.N, pc.K);
+}
+
+void stage(int buf, int tid, vec4 ra, vec4 rb) {
+    if (pc.transA == 0) {
+        const int m = tid >> 1;
+        const int kb = (tid & 1) * 4;
+        for (int q = 0; q < 4; ++q) tile_a[buf][kb + q][m >> 2][m & 3] = ra[q];
+    } else {
+        tile_a[buf][tid >> 5][tid & 31] = ra;
+    }
+    if (pc.transB == 0) {
+        tile_b[buf][tid >> 5][tid & 31] = rb;
+    } else {
+        const int n = tid >> 1;
+        const int kb = (tid & 1) * 4;
+        for (int q = 0; q < 4; ++q) tile_b[buf][kb + q][n >> 2][n & 3] = rb[q];
+    }
+}
+
+void main() {
+    offA = int(gl_WorkGroupID.z) * pc.strideA;
+    offB = int(gl_WorkGroupID.z) * pc.strideB;
+    offC = int(gl_WorkGroupID.z) * pc.strideC;
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int tid = ty * 16 + tx;
+    const int block_row = int(gl_WorkGroupID.y) * BM;
+    const int block_col = int(gl_WorkGroupID.x) * BN;
+
+    vec4 acc[8][2];
+    for (int i = 0; i < 8; ++i) { acc[i][0] = vec4(0.0); acc[i][1] = vec4(0.0); }
+
+    vec4 ra, rb;
+    fetch(0, tid, block_row, block_col, ra, rb);
+    stage(0, tid, ra, rb);
+    barrier();
+
+    int buf = 0;
+    for (int k0 = 0; k0 < pc.K; k0 += BK) {
+        // Prefetch the next slice into registers while computing this one
+        // (double-buffered shared memory: one barrier per slice).
+        const bool more = k0 + BK < pc.K;
+        if (more) fetch(k0 + BK, tid, block_row, block_col, ra, rb);
+
+        for (int k = 0; k < BK; ++k) {
+            const vec4 a0 = tile_a[buf][k][ty];
+            const vec4 a1 = tile_a[buf][k][ty + 16];
+            const vec4 b0 = tile_b[buf][k][tx];
+            const vec4 b1 = tile_b[buf][k][tx + 16];
+            for (int i = 0; i < 4; ++i) {
+                acc[i][0] = fma(vec4(a0[i]), b0, acc[i][0]);
+                acc[i][1] = fma(vec4(a0[i]), b1, acc[i][1]);
+                acc[i + 4][0] = fma(vec4(a1[i]), b0, acc[i + 4][0]);
+                acc[i + 4][1] = fma(vec4(a1[i]), b1, acc[i + 4][1]);
+            }
+        }
+
+        if (more) {
+            const int nb = buf ^ 1;
+            stage(nb, tid, ra, rb);
+            barrier();
+            buf = nb;
+        }
+    }
+
+    for (int i = 0; i < 8; ++i) {
+        const int row = block_row + (i < 4 ? ty * 4 + i : 64 + ty * 4 + (i - 4));
+        if (row >= pc.M) continue;
+        for (int h = 0; h < 2; ++h) {
+            const int col0 = block_col + h * 64 + tx * 4;
+            for (int j = 0; j < 4; ++j) {
+                if (col0 + j < pc.N) c[offC + row * pc.N + col0 + j] = acc[i][h][j];
+            }
+        }
+    }
+}

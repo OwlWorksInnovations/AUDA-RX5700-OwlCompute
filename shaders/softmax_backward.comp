@@ -1,0 +1,40 @@
+#version 450
+
+// Row-wise softmax backward: dx_j = scale * y_j * (dy_j - sum_k dy_k * y_k),
+// where scale is the input scale of the forward softmax(scale * x).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DY { float dy[]; };
+layout(std430, binding = 1) readonly buffer Y { float y[]; };
+layout(std430, binding = 2) writeonly buffer DX { float dx[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+    int seq;     // unused (layout shared with softmax)
+    int causal;  // unused
+    float scale;
+} pc;
+
+shared float scratch[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols = uint(pc.cols);
+    const uint base = row * cols;
+
+    float local_sum = 0.0;
+    for (uint j = tid; j < cols; j += 256u) local_sum += dy[base + j] * y[base + j];
+    scratch[tid] = local_sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        barrier();
+    }
+    const float dot = scratch[0];
+    for (uint j = tid; j < cols; j += 256u) {
+        dx[base + j] = pc.scale * y[base + j] * (dy[base + j] - dot);
+    }
+}

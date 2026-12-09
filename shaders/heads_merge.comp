@@ -1,0 +1,33 @@
+#version 450
+
+// [B, H*rep, T, D] -> [B*T, H*D], summing each group of rep heads. With
+// rep = 1 this is the inverse of heads_split; with rep > 1 it is the backward
+// of a GQA split.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int batch;
+    int seq;
+    int heads;  // output heads
+    int dim;
+    int rep;
+} pc;
+
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.batch * pc.seq * pc.heads * pc.dim) return;
+    const int d = idx % pc.dim;
+    const int h = (idx / pc.dim) % pc.heads;
+    const int row = idx / (pc.dim * pc.heads);
+    const int t = row % pc.seq;
+    const int b = row / pc.seq;
+    const int ho = pc.heads * pc.rep;
+    float s = 0.0;
+    for (int r = 0; r < pc.rep; ++r) {
+        s += x[((b * ho + h * pc.rep + r) * pc.seq + t) * pc.dim + d];
+    }
+    y[idx] = s;
+}

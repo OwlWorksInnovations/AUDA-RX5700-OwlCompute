@@ -1,0 +1,30 @@
+#version 450
+
+// Sum per-query-head K/V gradients over each KV group into the fused q/k/v
+// gradient: dst[row, col + g*128 + d] = sum_{h in group g} src[row, h*128 + d]
+// for g < H / rep. src [rows, H*128], dst row pitch ld (floats).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer S { vec4 s4[]; };
+layout(std430, binding = 1) writeonly buffer Dst { vec4 d4[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int H;
+    int rep;
+    int ld;
+    int col;
+} pc;
+
+void main() {
+    const int e = int(gl_GlobalInvocationID.x);   // over rows * G * 32 vec4
+    const int G = pc.H / pc.rep;
+    if (e >= pc.rows * G * 32) return;
+    const int dv = e & 31;
+    const int g = (e >> 5) % G;
+    const int row = (e >> 5) / G;
+    vec4 acc = vec4(0.0);
+    const int sbase = (row * pc.H * 128) >> 2;
+    for (int r = 0; r < pc.rep; ++r) acc += s4[sbase + (g * pc.rep + r) * 32 + dv];
+    d4[((row * pc.ld + pc.col + g * 128) >> 2) + dv] = acc;
+}

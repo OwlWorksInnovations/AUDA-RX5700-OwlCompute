@@ -1,0 +1,114 @@
+#version 450
+
+// C[M,N] = op(A)[M,K] * op(B)[K,N]
+// 64x64 workgroup tile, 16x16 threads, 4x4 outputs per thread.
+// Experimental: opt in with OWL_MATMUL_VARIANT=reg64 or set_matmul_variant().
+// transA: A is stored [K,M] instead of [M,K]
+// transB: B is stored [N,K] instead of [K,N]
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int transA;
+    int transB;
+    int strideA;
+    int strideB;
+    int strideC;
+} pc;
+
+const int BM = 64;
+const int BN = 64;
+const int BK = 16;
+const int TM = 4;
+const int TN = 4;
+const int THREADS = 256;
+
+shared float tile_a[BM][BK + 1];
+shared float tile_b[BK][BN + 1];
+
+// Batched: workgroup z selects batch element z; strideA/B/C are per-batch
+// element offsets (0 for a plain matmul).
+int offA, offB, offC;
+
+void main() {
+    offA = int(gl_WorkGroupID.z) * pc.strideA;
+    offB = int(gl_WorkGroupID.z) * pc.strideB;
+    offC = int(gl_WorkGroupID.z) * pc.strideC;
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int tid = ty * 16 + tx;
+    const int block_row = int(gl_WorkGroupID.y) * BM;
+    const int block_col = int(gl_WorkGroupID.x) * BN;
+
+    float acc[TM][TN];
+    for (int i = 0; i < TM; ++i) {
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.0;
+    }
+
+    for (int k0 = 0; k0 < pc.K; k0 += BK) {
+        // 64x16 = 1024 floats, four per thread.
+        for (int it = 0; it < (BM * BK) / THREADS; ++it) {
+            const int idx = tid + it * THREADS;
+            const int r = idx / BK;
+            const int kk = idx - r * BK;
+            const int global_r = block_row + r;
+            const int global_k = k0 + kk;
+            float v = 0.0;
+            if (global_r < pc.M && global_k < pc.K) {
+                v = pc.transA == 0 ? a[offA + global_r * pc.K + global_k]
+                                   : a[offA + global_k * pc.M + global_r];
+            }
+            tile_a[r][kk] = v;
+        }
+        // 16x64 = 1024 floats, four per thread.
+        for (int it = 0; it < (BK * BN) / THREADS; ++it) {
+            const int idx = tid + it * THREADS;
+            const int kk = idx / BN;
+            const int col = idx - kk * BN;
+            const int global_k = k0 + kk;
+            const int global_col = block_col + col;
+            float v = 0.0;
+            if (global_k < pc.K && global_col < pc.N) {
+                v = pc.transB == 0 ? b[offB + global_k * pc.N + global_col]
+                                   : b[offB + global_col * pc.K + global_k];
+            }
+            tile_b[kk][col] = v;
+        }
+
+        barrier();
+
+        const int row_base = ty * TM;
+        const int col_base = tx * TN;
+        for (int k = 0; k < BK; ++k) {
+            float av[TM];
+            float bv[TN];
+            for (int i = 0; i < TM; ++i) av[i] = tile_a[row_base + i][k];
+            for (int j = 0; j < TN; ++j) bv[j] = tile_b[k][col_base + j];
+            for (int i = 0; i < TM; ++i) {
+                for (int j = 0; j < TN; ++j) {
+                    acc[i][j] = fma(av[i], bv[j], acc[i][j]);
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    for (int i = 0; i < TM; ++i) {
+        const int row = block_row + ty * TM + i;
+        if (row >= pc.M) continue;
+        for (int j = 0; j < TN; ++j) {
+            const int col = block_col + tx * TN + j;
+            if (col < pc.N) {
+                c[offC + row * pc.N + col] = acc[i][j];
+            }
+        }
+    }
+}

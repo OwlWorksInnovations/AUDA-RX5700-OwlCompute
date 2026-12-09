@@ -1,0 +1,241 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Block-sparse flash attention backward, query side: packed fp16
+// (v_pk_fmac_f16) inner products folded to fp32 every 32 dims / 32 keys.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QKV { uvec4 qkv[]; };   // fp16 [M, ld]
+layout(std430, binding = 1) readonly buffer DO { uvec4 dov[]; };    // fp16 [M, H*128]
+layout(std430, binding = 2) readonly buffer LSE { float lse[]; };   // [H, M]
+layout(std430, binding = 3) readonly buffer Dv { float dval[]; };   // [H, M]
+layout(std430, binding = 4) readonly buffer Lay { int lay[]; };
+layout(std430, binding = 5) writeonly buffer DQKV { vec4 dq4[]; };  // fp32 [M, dq_ld]
+layout(std430, binding = 6) writeonly buffer PSt { uvec2 pst[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int H;
+    int rep;
+    int ld;        // qkv row pitch (halfs)
+    int kcol;
+    int vcol;
+    float scale;
+    int kend_off;
+    int ptr_off;   // qptr
+    int list_off;  // qlist
+    int kptr_off;
+    int npairs;
+    float dq_scale;
+    int dq_ld;     // dqkv row pitch (floats)
+} pc;
+
+shared uvec4 lds[1280];
+shared uvec2 dsl[1024];  // dS [key][tq]: rows tq + 16i, i < 4
+shared int kend_s[64];
+
+void mma4x4_pk(uvec4 a[4], uvec4 b[4], inout uint part[4][4]) {
+    [[unroll]] for (int w = 0; w < 4; ++w) {
+        f16vec2 x[4], y[4];
+        [[unroll]] for (int i = 0; i < 4; ++i) x[i] = unpackFloat2x16(a[i][w]);
+        [[unroll]] for (int j = 0; j < 4; ++j) y[j] = unpackFloat2x16(b[j][w]);
+        [[unroll]] for (int i = 0; i < 4; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j)
+                part[i][j] = packFloat2x16(fma(x[i], y[j], unpackFloat2x16(part[i][j])));
+    }
+}
+
+int tid, ld8, do8, qc8, kc8, vc8;
+
+void load_stage(int q0, int k0, int s, out uvec4 a, out uvec4 b) {
+    const int row = tid >> 2;
+    const int c = (s & 3) * 4 + (tid & 3);
+    const int q = q0 + row;
+    const int k = k0 + row;
+    a = uvec4(0u);
+    b = uvec4(0u);
+    if (s < 4) {
+        if (q < pc.M) {
+            a = qkv[q * ld8 + qc8 + c];
+            const f16vec2 sc = f16vec2(float16_t(pc.scale));
+            [[unroll]] for (int w = 0; w < 4; ++w) a[w] = packFloat2x16(unpackFloat2x16(a[w]) * sc);
+        }
+        if (k < pc.M) b = qkv[k * ld8 + kc8 + c];
+    } else {
+        if (q < pc.M) a = dov[q * do8 + qc8 + c];
+        if (k < pc.M) b = qkv[k * ld8 + vc8 + c];
+    }
+}
+
+void store_stage(int buf, uvec4 a, uvec4 b) {
+    const int o = buf * 640 + (tid >> 2) * 5 + (tid & 3);
+    lds[o] = a;
+    lds[o + 320] = b;
+}
+
+void main() {
+    tid = int(gl_LocalInvocationID.x);
+    const int nz = pc.M >> 30;
+    const int tk = tid & 15;
+    const int tq = tid >> 4;
+    const int qb = int(gl_WorkGroupID.x);
+    const int h = int(gl_WorkGroupID.y);
+    const int q0 = qb * 64;
+    const int g = h / pc.rep;
+    ld8 = pc.ld >> 3;
+    do8 = (pc.H * 128) >> 3;
+    qc8 = h * 16;
+    kc8 = (pc.kcol + g * 128) >> 3;
+    vc8 = (pc.vcol + g * 128) >> 3;
+
+    float lse_i[4];
+    float d_i[4];
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        const int q = min(q0 + tq + 16 * i, pc.M - 1);
+        lse_i[i] = lse[h * pc.M + q];
+        d_i[i] = dval[h * pc.M + q];
+    }
+    float dq[4][8];
+    [[unroll]] for (int i = 0; i < 4; ++i)
+        [[unroll]] for (int e = 0; e < 8; ++e) dq[i][e] = 0.0;
+
+    const int lb = pc.list_off + lay[pc.ptr_off + qb];
+    const int le = pc.list_off + lay[pc.ptr_off + qb + 1];
+    int kb = lay[lb];
+    int k0 = kb * 64;
+    uvec4 ra, rb;
+    load_stage(q0, k0, 0, ra, rb);
+    store_stage(0, ra, rb);
+    if (tid < 64) kend_s[tid] = k0 + tid < pc.M ? lay[pc.kend_off + k0 + tid] : 0;
+    barrier();
+
+    for (int li = lb; li < le; ++li) {
+        vec4 s[4];
+        [[unroll]] for (int i = 0; i < 4; ++i) s[i] = vec4(0.0);
+        for (int st = 0; st < 4 + nz; ++st) {
+            load_stage(q0, k0, st + 1, ra, rb);
+            const int b = (st & 1) * 640;
+            uint part[4][4];
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                [[unroll]] for (int j = 0; j < 4; ++j) part[i][j] = 0u;
+            for (int c = 0; c < 4 + nz; ++c) {
+                uvec4 av[4], kv[4];
+                [[unroll]] for (int i = 0; i < 4; ++i) av[i] = lds[b + (tq + 16 * i) * 5 + c];
+                [[unroll]] for (int j = 0; j < 4; ++j) kv[j] = lds[b + 320 + (tk + 16 * j) * 5 + c];
+                mma4x4_pk(av, kv, part);
+            }
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                [[unroll]] for (int j = 0; j < 4; ++j) {
+                    const vec2 p = vec2(unpackFloat2x16(part[i][j]));
+                    s[i][j] += p.x + p.y;
+                }
+            store_stage((st + 1) & 1, ra, rb);
+            barrier();
+        }
+        uvec2 pp[4];
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            const int q = q0 + tq + 16 * i;
+            vec4 p;
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const int kr = tk + 16 * j;
+                const bool ok = k0 + kr <= q && q < kend_s[kr];
+                p[j] = ok ? exp(s[i][j] - lse_i[i]) : 0.0;
+            }
+            pp[i] = uvec2(packHalf2x16(p.xy), packHalf2x16(p.zw));
+        }
+        vec4 dp[4];
+        [[unroll]] for (int i = 0; i < 4; ++i) dp[i] = vec4(0.0);
+        uvec4 kblk[4];
+        for (int st = 4; st < 8 + nz; ++st) {
+            if (st < 7) {
+                load_stage(q0, k0, st + 1, ra, rb);
+            } else {
+                [[unroll]] for (int u = 0; u < 4; ++u) {
+                    const int idx = tid + 256 * u;
+                    const int k = k0 + (idx >> 4);
+                    kblk[u] = k < pc.M ? qkv[k * ld8 + kc8 + (idx & 15)] : uvec4(0u);
+                }
+            }
+            const int b = (st & 1) * 640;
+            uint part[4][4];
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                [[unroll]] for (int j = 0; j < 4; ++j) part[i][j] = 0u;
+            for (int c = 0; c < 4 + nz; ++c) {
+                uvec4 av[4], kv[4];
+                [[unroll]] for (int i = 0; i < 4; ++i) av[i] = lds[b + (tq + 16 * i) * 5 + c];
+                [[unroll]] for (int j = 0; j < 4; ++j) kv[j] = lds[b + 320 + (tk + 16 * j) * 5 + c];
+                mma4x4_pk(av, kv, part);
+            }
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                [[unroll]] for (int j = 0; j < 4; ++j) {
+                    const vec2 p = vec2(unpackFloat2x16(part[i][j]));
+                    dp[i][j] += p.x + p.y;
+                }
+            if (st < 7) store_stage((st + 1) & 1, ra, rb);
+            barrier();
+        }
+        const int pidx = lay[pc.kptr_off + kb] + qb - kb;
+        const int pbase = ((h * pc.npairs + pidx) * 2) * 1024;
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            const vec4 p = vec4(unpackHalf2x16(pp[i].x), unpackHalf2x16(pp[i].y));
+            dp[i] = p * (dp[i] - d_i[i]);
+            const int o = pbase + (tq + 16 * i) * 16 + tk;
+            pst[o] = pp[i];
+            pst[o + 1024] = uvec2(packHalf2x16(dp[i].xy), packHalf2x16(dp[i].zw));
+        }
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            dsl[(tk + 16 * j) * 16 + tq] = uvec2(packHalf2x16(vec2(dp[0][j], dp[1][j])),
+                                                 packHalf2x16(vec2(dp[2][j], dp[3][j])));
+        [[unroll]] for (int u = 0; u < 4; ++u) lds[tid + 256 * u] = kblk[u];
+        barrier();
+        const bool more = li + 1 < le;
+        int nkb = kb;
+        if (more) {
+            nkb = lay[li + 1];
+            load_stage(q0, nkb * 64, 0, ra, rb);
+        }
+        // dQ += dS K: packed f16vec2 FMAs folded to fp32 every 32 keys.
+        for (int kc = 0; kc < 2 + nz; ++kc) {
+            uint dqp[4][4];
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                [[unroll]] for (int w = 0; w < 4; ++w) dqp[i][w] = 0u;
+            for (int k = 0; k < 32 + nz; k += 4) {
+                const int kb0 = kc * 32 + k;
+                [[unroll]] for (int kk = 0; kk < 4; ++kk) {
+                    const uvec2 d2 = dsl[(kb0 + kk) * 16 + tq];
+                    const uvec4 kv = lds[(kb0 + kk) * 16 + tk];
+                    const f16vec2 d01 = unpackFloat2x16(d2.x);
+                    const f16vec2 d23 = unpackFloat2x16(d2.y);
+                    const f16vec2 dsv[4] = f16vec2[4](d01.xx, d01.yy, d23.xx, d23.yy);
+                    [[unroll]] for (int w = 0; w < 4; ++w) {
+                        const f16vec2 kx = unpackFloat2x16(kv[w]);
+                        [[unroll]] for (int i = 0; i < 4; ++i)
+                            dqp[i][w] = packFloat2x16(fma(dsv[i], kx, unpackFloat2x16(dqp[i][w])));
+                    }
+                }
+            }
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                [[unroll]] for (int w = 0; w < 4; ++w) {
+                    const vec2 d = vec2(unpackFloat2x16(dqp[i][w]));
+                    dq[i][2 * w] += d.x;
+                    dq[i][2 * w + 1] += d.y;
+                }
+        }
+        barrier();
+        if (more) {
+            kb = nkb;
+            k0 = kb * 64;
+            store_stage(0, ra, rb);
+            if (tid < 64) kend_s[tid] = k0 + tid < pc.M ? lay[pc.kend_off + k0 + tid] : 0;
+            barrier();
+        }
+    }
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        const int q = q0 + tq + 16 * i;
+        if (q >= pc.M) continue;
+        const int e = (q * pc.dq_ld + h * 128 + 8 * tk) >> 2;
+        dq4[e] = vec4(dq[i][0], dq[i][1], dq[i][2], dq[i][3]) * pc.dq_scale;
+        dq4[e + 1] = vec4(dq[i][4], dq[i][5], dq[i][6], dq[i][7]) * pc.dq_scale;
+    }
+}

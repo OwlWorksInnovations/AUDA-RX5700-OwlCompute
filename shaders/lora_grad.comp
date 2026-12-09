@@ -1,0 +1,127 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// LoRA weight gradients, reduced over tokens (rows m):
+//   out[n * s_n + r * s_r] = alpha * sum_m Y[m, n] * Z[m, zoff(n) + r],  r < R
+// Y [M, ldy] row-major, columns [0, N) (fp32, or packed fp16 when y_half);
+// Z [M, ldz] fp32. zoff(n) = R * group(n) (R a multiple of 4 when grouped): group(n) = n & 1 when pair != 0
+// (interleaved gate/up columns), else (n >= seg1) + (n >= seg2) (concatenated
+// q/k/v columns; pass seg1 = seg2 = N for a single projection).
+//   dA = dax^T X:       Y = X,  Z = dax, R = all ranks, out [R, N]: s_n = 1, s_r = N
+//   dB = s dy^T (xA^T): Y = dy, Z = AX,  R = 16,        out [N, R]: s_n = R, s_r = 1
+// Memory-bound on Y (the old path ran these through 64/128-wide GEMM tiles
+// with 16 used columns). Each thread owns 2 adjacent columns and up to RB*4
+// ranks; a workgroup covers 512 columns and one chunk of rows (workgroup y).
+// With several chunks the partial sums go to out + chunk * N * R and are
+// summed afterwards (sum_rows).
+#ifndef RB
+#define RB 4
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Y { uint yw[]; };
+layout(std430, binding = 1) readonly buffer Z { float z[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int ldy;
+    int y_half;
+    int R;
+    int ldz;
+    float alpha;
+    int chunk;
+    int s_n;
+    int s_r;
+    int pair;
+    int seg1;
+    int seg2;
+} pc;
+
+const int ZT = 32;           // Z rows staged per pass
+const int ZW = 48;           // max Z columns
+shared vec4 zs[ZT][ZW / 4];
+
+int group_of(int n) {
+    if (pc.pair != 0) return n & 1;
+    return (n >= pc.seg1 ? 1 : 0) + (n >= pc.seg2 ? 1 : 0);
+}
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int n0 = (int(gl_WorkGroupID.x) * 256 + tid) * 2;
+    const int m_begin = int(gl_WorkGroupID.y) * pc.chunk;
+    const int m_end = min(pc.M, m_begin + pc.chunk);
+    const bool live = n0 < pc.N;
+    const int g0 = live ? group_of(n0) * (pc.R >> 2) : 0;
+    const int g1 = live ? group_of(n0 + 1) * (pc.R >> 2) : 0;
+    const int zq = (pc.ldz + 3) >> 2;
+
+    vec4 acc0[RB];
+    vec4 acc1[RB];
+    [[unroll]] for (int q = 0; q < RB; ++q) {
+        acc0[q] = vec4(0.0);
+        acc1[q] = vec4(0.0);
+    }
+
+    for (int mt = m_begin; mt < m_end; mt += ZT) {
+        const int rows = min(ZT, m_end - mt);
+        // Stage Z[mt .. mt+rows, 0 .. ldz) (zero-padded to whole vec4s).
+        for (int idx = tid; idx < ZT * (ZW / 4); idx += 256) {
+            const int r = idx / (ZW / 4);
+            const int q = idx - r * (ZW / 4);
+            vec4 v = vec4(0.0);
+            if (r < rows && q < zq) {
+                const int base = (mt + r) * pc.ldz + q * 4;
+                for (int j = 0; j < 4; ++j)
+                    if (q * 4 + j < pc.ldz) v[j] = z[base + j];
+            }
+            zs[r][q] = v;
+        }
+        barrier();
+        if (live) {
+            int i = 0;
+            for (; i + 4 <= rows; i += 4) {
+                vec2 y[4];
+                [[unroll]] for (int u = 0; u < 4; ++u) {
+                    const int e = (mt + i + u) * pc.ldy + n0;
+                    if (pc.y_half != 0) y[u] = unpackHalf2x16(yw[e >> 1]);
+                    else y[u] = vec2(uintBitsToFloat(yw[e]), uintBitsToFloat(yw[e + 1]));
+                }
+                [[unroll]] for (int u = 0; u < 4; ++u) {
+                    [[unroll]] for (int q = 0; q < RB; ++q) {
+                        if (q * 4 < pc.R) {
+                            acc0[q] += y[u].x * zs[i + u][g0 + q];
+                            acc1[q] += y[u].y * zs[i + u][g1 + q];
+                        }
+                    }
+                }
+            }
+            for (; i < rows; ++i) {
+                const int e = (mt + i) * pc.ldy + n0;
+                const vec2 y = pc.y_half != 0 ? unpackHalf2x16(yw[e >> 1])
+                                              : vec2(uintBitsToFloat(yw[e]), uintBitsToFloat(yw[e + 1]));
+                [[unroll]] for (int q = 0; q < RB; ++q) {
+                    if (q * 4 < pc.R) {
+                        acc0[q] += y.x * zs[i][g0 + q];
+                        acc1[q] += y.y * zs[i][g1 + q];
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+    if (!live) return;
+    const int base = int(gl_WorkGroupID.y) * pc.N * pc.R;
+    [[unroll]] for (int q = 0; q < RB; ++q) {
+        [[unroll]] for (int j = 0; j < 4; ++j) {
+            const int r = q * 4 + j;
+            if (r < pc.R) {
+                o[base + n0 * pc.s_n + r * pc.s_r] = pc.alpha * acc0[q][j];
+                o[base + (n0 + 1) * pc.s_n + r * pc.s_r] = pc.alpha * acc1[q][j];
+            }
+        }
+    }
+}

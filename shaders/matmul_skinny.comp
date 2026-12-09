@@ -1,0 +1,62 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// C[M,N] = alpha * A[M,K] * op(B), for narrow outputs (N <= 32) with long K,
+// e.g. LoRA's x * A^T (N = rank). A workgroup covers 8 rows; 32 lanes per row
+// stride through a K chunk (coalesced A and B loads, B shared by the 8 rows
+// through the cache), then a clustered subgroup sum per row. Workgroup y is
+// the K chunk: with several chunks, partial sums go to out[chunk][M][N] and
+// are summed afterwards.
+// op(B) = B^T with B [N,K] when trans_b, else B [K,N].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int trans_b;
+    float alpha;
+    int chunk;  // K elements per workgroup y
+} pc;
+
+const int MAXN = 32;
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int lane = tid & 31;
+    const int m = int(gl_WorkGroupID.x) * 8 + (tid >> 5);
+    const int k0 = int(gl_WorkGroupID.y) * pc.chunk;
+    const int k1 = min(pc.K, k0 + pc.chunk);
+    const int K = pc.K;
+    const int N = pc.N;
+    float acc[MAXN];
+    for (int n = 0; n < MAXN; ++n) acc[n] = 0.0;
+    if (m < pc.M) {
+        if (pc.trans_b != 0) {
+            for (int k = k0 + lane; k < k1; k += 32) {
+                const float av = a[m * K + k];
+                for (int n = 0; n < MAXN; ++n)
+                    if (n < N) acc[n] += av * b[n * K + k];
+            }
+        } else {
+            for (int k = k0 + lane; k < k1; k += 32) {
+                const float av = a[m * K + k];
+                for (int n = 0; n < MAXN; ++n)
+                    if (n < N) acc[n] += av * b[k * N + n];
+            }
+        }
+    }
+    for (int n = 0; n < MAXN; ++n) {
+        if (n < N) {
+            const float s = subgroupClusteredAdd(acc[n], 32);
+            if (lane == 0 && m < pc.M) {
+                c[(int(gl_WorkGroupID.y) * pc.M + m) * N + n] = pc.alpha * s;
+            }
+        }
+    }
+}

@@ -1,0 +1,45 @@
+#version 450
+
+// C[M,N] = (accumulate ? Y : 0) + alpha * A[M,K] * op(B) for small K (<= 32),
+// e.g. LoRA's (x A^T) * B^T with K = rank. Memory bound: each thread loads its
+// column of op(B) into registers once and reuses it for ROWS output rows; rows
+// of A are wave-uniform (broadcast) loads, Y/C accesses are coalesced.
+// op(B) = B^T with B [N,K] when trans_b, else B [K,N].
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) readonly buffer Y { float y[]; };
+layout(std430, binding = 3) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int trans_b;
+    float alpha;
+    int accumulate;
+} pc;
+
+const int MAXK = 32;
+const int ROWS = 16;  // rows per thread; a workgroup covers 4 * ROWS rows
+
+void main() {
+    const int n = int(gl_GlobalInvocationID.x);
+    if (n >= pc.N) return;
+    const int K = pc.K;
+    float bc[MAXK];
+    for (int k = 0; k < MAXK; ++k) {
+        bc[k] = k < K ? (pc.trans_b != 0 ? b[n * K + k] : b[k * pc.N + n]) : 0.0;
+    }
+    const int m0 = int(gl_WorkGroupID.y) * 4 * ROWS + int(gl_LocalInvocationID.y);
+    for (int i = 0; i < ROWS; ++i) {
+        const int m = m0 + i * 4;
+        if (m >= pc.M) break;
+        float s = 0.0;
+        for (int k = 0; k < MAXK; ++k)
+            if (k < K) s += a[m * K + k] * bc[k];
+        const int idx = m * pc.N + n;
+        c[idx] = (pc.accumulate != 0 ? y[idx] : 0.0) + pc.alpha * s;
+    }
+}

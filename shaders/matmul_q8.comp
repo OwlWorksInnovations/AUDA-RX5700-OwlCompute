@@ -1,0 +1,52 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+
+// C[M,N] = A[M,K] * Wq[N,K]^T with per-output-row int8 weights.
+// A: float32 [M,K]; Wq: int8 [N,K] (row-major); scale: float32 [N].
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer W { int8_t w[]; };
+layout(std430, binding = 2) readonly buffer Scale { float scale[]; };
+layout(std430, binding = 3) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+} pc;
+
+shared float tile_a[16][17];
+shared float tile_w[16][17];
+
+void main() {
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int col = int(gl_WorkGroupID.x) * 16 + tx;
+    const int row = int(gl_WorkGroupID.y) * 16 + ty;
+
+    float acc = 0.0;
+    const float wscale = (col < pc.N) ? scale[col] : 0.0;
+
+    for (int k0 = 0; k0 < pc.K; k0 += 16) {
+        const int kk_a = k0 + tx;
+        const int kk_w = k0 + ty;
+
+        float av = 0.0;
+        if (row < pc.M && kk_a < pc.K) av = a[row * pc.K + kk_a];
+        tile_a[ty][tx] = av;
+
+        float wv = 0.0;
+        if (col < pc.N && kk_w < pc.K) wv = float(int(w[col * pc.K + kk_w])) * wscale;
+        tile_w[ty][tx] = wv;
+
+        barrier();
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            acc = fma(tile_a[ty][k], tile_w[k][tx], acc);
+        }
+        barrier();
+    }
+
+    if (row < pc.M && col < pc.N) c[row * pc.N + col] = acc;
+}

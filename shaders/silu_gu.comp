@@ -1,0 +1,34 @@
+#version 450
+
+// f = silu(g) * u from interleaved (g, u) fp16 pairs: gu [M, 2F] -> f [M, F],
+// both packed fp16. One thread per 4 output pairs (8 outputs): 2x 16-byte loads,
+// 1x 16-byte store when aligned, with tail fallback.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer GU { uvec2 gu[]; };
+layout(std430, binding = 0) readonly buffer GU4 { uvec4 gu4[]; };
+layout(std430, binding = 1) writeonly buffer F { uint f[]; };
+layout(std430, binding = 1) writeonly buffer F4 { uvec4 f4[]; };
+
+layout(push_constant) uniform Push {
+    int n;  // output pairs (M * F / 2)
+} pc;
+
+uint silu_pair(uvec2 w) {
+    const vec2 a = unpackHalf2x16(w.x);
+    const vec2 b = unpackHalf2x16(w.y);
+    return packHalf2x16(vec2(a.x / (1.0 + exp(-a.x)) * a.y, b.x / (1.0 + exp(-b.x)) * b.y));
+}
+
+void main() {
+    const int e4 = int(gl_GlobalInvocationID.x);
+    const int base = e4 * 4;
+    if (base >= pc.n) return;
+    if (base + 4 <= pc.n) {
+        const uvec4 g0 = gu4[e4 * 2];
+        const uvec4 g1 = gu4[e4 * 2 + 1];
+        f4[e4] = uvec4(silu_pair(g0.xy), silu_pair(g0.zw), silu_pair(g1.xy), silu_pair(g1.zw));
+    } else {
+        for (int i = base; i < pc.n; ++i) f[i] = silu_pair(gu[i]);
+    }
+}

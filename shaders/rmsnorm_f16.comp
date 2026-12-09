@@ -1,0 +1,79 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// RMS normalisation with an fp16 output (the next GEMM's operand):
+// y = fp16(x * rstd * gamma), rstd = 1/sqrt(mean(x^2) + eps), saved per row.
+// x: [rows, cols] fp32 (cols even); y: packed fp16 pairs.
+// Fast path (cols % 4 == 0 && cols <= 2048): vec4 loads, uvec2 stores,
+// single-pass register caching of x, subgroupAdd reduction (1 barrier).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(std430, binding = 1) readonly buffer Gamma4 { vec4 g4[]; };
+layout(std430, binding = 2) writeonly buffer Y { uint y[]; };
+layout(std430, binding = 2) writeonly buffer Y2 { uvec2 y2[]; };
+layout(std430, binding = 3) writeonly buffer Rstd { float rstd[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+    float eps;
+} pc;
+
+shared float scratch[16];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols = uint(pc.cols);
+
+    if ((cols & 3u) == 0u && cols <= 2048u) {
+        const uint cols4 = cols >> 2;
+        const uint base4 = row * cols4;
+        vec4 xv[4];
+        float s = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint j = tid + k * 128u;
+            if (j < cols4) {
+                const vec4 xj = x4[base4 + j];
+                xv[k] = xj;
+                s += dot(xj, xj);
+            }
+        }
+        s = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) scratch[gl_SubgroupID] = s;
+        barrier();
+        float total = 0.0;
+        for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) total += scratch[sg];
+        const float r = inversesqrt(total / float(cols) + pc.eps);
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint j = tid + k * 128u;
+            if (j < cols4) {
+                const vec4 v = xv[k] * (r * g4[j]);
+                y2[base4 + j] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+            }
+        }
+        if (tid == 0u) rstd[row] = r;
+        return;
+    }
+
+    const uint base = row * cols;
+    float s = 0.0;
+    for (uint j = tid; j < cols; j += 128u) {
+        const float v = x[base + j];
+        s += v * v;
+    }
+    s = subgroupAdd(s);
+    if (gl_SubgroupInvocationID == 0u) scratch[gl_SubgroupID] = s;
+    barrier();
+    float total = 0.0;
+    for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) total += scratch[sg];
+    const float r = inversesqrt(total / float(cols) + pc.eps);
+    for (uint j = tid * 2u; j < cols; j += 256u)
+        y[(base + j) >> 1] = packHalf2x16(vec2(x[base + j] * r * gamma[j],
+                                               x[base + j + 1u] * r * gamma[j + 1u]));
+    if (tid == 0u) rstd[row] = r;
+}

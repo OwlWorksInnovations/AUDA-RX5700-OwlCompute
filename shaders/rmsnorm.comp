@@ -1,0 +1,40 @@
+#version 450
+
+// Row-wise RMS normalisation: y = x * rstd * gamma, rstd = 1/sqrt(mean(x^2)+eps).
+// x, y: [rows, cols] float32; gamma: [cols]; rstd: [rows] (saved for backward).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Gamma { float gamma[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) writeonly buffer Rstd { float rstd[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+    float eps;
+} pc;
+
+shared float scratch[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols = uint(pc.cols);
+    const uint base = row * cols;
+    float s = 0.0;
+    for (uint j = tid; j < cols; j += 256u) {
+        const float v = x[base + j];
+        s += v * v;
+    }
+    scratch[tid] = s;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        barrier();
+    }
+    const float r = inversesqrt(scratch[0] / float(cols) + pc.eps);
+    for (uint j = tid; j < cols; j += 256u) y[base + j] = x[base + j] * r * gamma[j];
+    if (tid == 0u) rstd[row] = r;
+}

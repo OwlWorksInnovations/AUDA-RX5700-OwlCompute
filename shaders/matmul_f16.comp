@@ -1,0 +1,101 @@
+#version 450
+
+// Mixed precision: C[M,N] (fp32) = op(A) * op(B), A/B stored as packed fp16
+// (two halves per uint), fp32 math and accumulation.
+// 64x64 workgroup tile, 16x16 threads, 4x4 outputs per thread.
+// transA: A is stored [K,M]; transB: B is stored [N,K]. alpha scales C.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, binding = 1) readonly buffer B { uint b[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int transA;
+    int transB;
+    float alpha;
+} pc;
+
+const int BM = 64;
+const int BN = 64;
+const int BK = 16;
+const int TM = 4;
+const int TN = 4;
+const int THREADS = 256;
+
+shared float tile_a[BM][BK + 1];
+shared float tile_b[BK][BN + 1];
+
+float ld_a(uint e) {
+    const vec2 h = unpackHalf2x16(a[e >> 1]);
+    return (e & 1u) == 0u ? h.x : h.y;
+}
+float ld_b(uint e) {
+    const vec2 h = unpackHalf2x16(b[e >> 1]);
+    return (e & 1u) == 0u ? h.x : h.y;
+}
+
+void main() {
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int tid = ty * 16 + tx;
+    const int block_row = int(gl_WorkGroupID.y) * BM;
+    const int block_col = int(gl_WorkGroupID.x) * BN;
+
+    float acc[TM][TN];
+    for (int i = 0; i < TM; ++i)
+        for (int j = 0; j < TN; ++j) acc[i][j] = 0.0;
+
+    for (int k0 = 0; k0 < pc.K; k0 += BK) {
+        for (int it = 0; it < (BM * BK) / THREADS; ++it) {
+            const int idx = tid + it * THREADS;
+            const int r = idx / BK;
+            const int kk = idx - r * BK;
+            const int gr = block_row + r;
+            const int gk = k0 + kk;
+            float v = 0.0;
+            if (gr < pc.M && gk < pc.K) {
+                v = ld_a(uint(pc.transA == 0 ? gr * pc.K + gk : gk * pc.M + gr));
+            }
+            tile_a[r][kk] = v;
+        }
+        for (int it = 0; it < (BK * BN) / THREADS; ++it) {
+            const int idx = tid + it * THREADS;
+            const int kk = idx / BN;
+            const int col = idx - kk * BN;
+            const int gk = k0 + kk;
+            const int gc = block_col + col;
+            float v = 0.0;
+            if (gk < pc.K && gc < pc.N) {
+                v = ld_b(uint(pc.transB == 0 ? gk * pc.N + gc : gc * pc.K + gk));
+            }
+            tile_b[kk][col] = v;
+        }
+        barrier();
+
+        const int row_base = ty * TM;
+        const int col_base = tx * TN;
+        for (int k = 0; k < BK; ++k) {
+            float av[TM];
+            float bv[TN];
+            for (int i = 0; i < TM; ++i) av[i] = tile_a[row_base + i][k];
+            for (int j = 0; j < TN; ++j) bv[j] = tile_b[k][col_base + j];
+            for (int i = 0; i < TM; ++i)
+                for (int j = 0; j < TN; ++j) acc[i][j] = fma(av[i], bv[j], acc[i][j]);
+        }
+        barrier();
+    }
+
+    for (int i = 0; i < TM; ++i) {
+        const int row = block_row + ty * TM + i;
+        if (row >= pc.M) continue;
+        for (int j = 0; j < TN; ++j) {
+            const int col = block_col + tx * TN + j;
+            if (col < pc.N) c[row * pc.N + col] = acc[i][j] * pc.alpha;
+        }
+    }
+}

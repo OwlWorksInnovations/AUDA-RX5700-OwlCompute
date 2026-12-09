@@ -1,0 +1,56 @@
+#version 450
+
+// Row-wise softmax with an optional causal mask and input scale.
+// out[r, j] = softmax(scale * x[r, :]) restricted to j <= (r % seq) when causal.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int rows;
+    int cols;
+    int seq;
+    int causal;
+    float scale;
+} pc;
+
+shared float scratch[256];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= uint(pc.rows)) return;
+    const uint cols = uint(pc.cols);
+    const uint base = row * cols;
+    const int limit = pc.causal != 0 ? int(row % uint(pc.seq)) : int(cols) - 1;
+
+    float local_max = -3.402823466e+38;
+    for (uint j = tid; j < cols; j += 256u) {
+        if (int(j) <= limit) local_max = max(local_max, x[base + j] * pc.scale);
+    }
+    scratch[tid] = local_max;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] = max(scratch[tid], scratch[tid + stride]);
+        barrier();
+    }
+    const float row_max = scratch[0];
+    barrier();  // every wave must read the max before scratch is reused
+
+    float local_sum = 0.0;
+    for (uint j = tid; j < cols; j += 256u) {
+        if (int(j) <= limit) local_sum += exp(x[base + j] * pc.scale - row_max);
+    }
+    scratch[tid] = local_sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) scratch[tid] += scratch[tid + stride];
+        barrier();
+    }
+    const float inv_sum = 1.0 / scratch[0];
+
+    for (uint j = tid; j < cols; j += 256u) {
+        y[base + j] = (int(j) <= limit) ? exp(x[base + j] * pc.scale - row_max) * inv_sum : 0.0;
+    }
+}
