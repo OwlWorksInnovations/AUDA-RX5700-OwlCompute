@@ -138,6 +138,21 @@ OWL_API int owl_adam_step(OwlTensor* param, OwlTensor* grad, OwlTensor* m, OwlTe
 // Sum of squares over n float32 tensors, written to *out.
 OWL_API int owl_sum_squares(OwlTensor** ts, int n, float* out);
 
+// GGUF quantized matmul & KV-cache ops.
+OWL_API OwlTensor* owl_matmul_gguf(OwlTensor* a, OwlTensor* w, int64_t N, int64_t K, int ggml_type);
+OWL_API int owl_rope_pos(OwlTensor* x, int heads, int head_dim, int pos0, float theta, int mode);
+OWL_API int owl_kv_cache_write(OwlTensor* k, OwlTensor* v, OwlTensor* k_cache, OwlTensor* v_cache,
+                               int pos0);
+OWL_API OwlTensor* owl_attn_kv(OwlTensor* q, OwlTensor* k_cache, OwlTensor* v_cache, int heads,
+                               int kv_heads, int head_dim, int pos0, float scale);
+
+// Vision / CNN ops (NCHW, batch=1, fp32).
+OWL_API OwlTensor* owl_conv2d(OwlTensor* x, OwlTensor* w, OwlTensor* bias, int stride, int pad,
+                              int groups, int act);
+OWL_API OwlTensor* owl_maxpool2d(OwlTensor* x, int k, int stride, int pad);
+OWL_API OwlTensor* owl_upsample2d(OwlTensor* x, int scale);
+OWL_API OwlTensor* owl_concat_ch(OwlTensor* a, OwlTensor* b);
+
 #ifdef __cplusplus
 }
 #endif

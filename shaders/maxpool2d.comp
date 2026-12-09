@@ -1,0 +1,40 @@
+#version 450
+
+// 2D MaxPool for NCHW (batch=1): x [C, H, W] -> y [C, H_out, W_out].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int C;
+    int H;
+    int W;
+    int K;
+    int stride;
+    int pad;
+    int H_out;
+    int W_out;
+} pc;
+
+void main() {
+    const int hw_out = pc.H_out * pc.W_out;
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.C * hw_out) return;
+    const int c = idx / hw_out;
+    const int rem = idx - c * hw_out;
+    const int oh = rem / pc.W_out;
+    const int ow = rem - oh * pc.W_out;
+    const int x_base = c * pc.H * pc.W;
+    float mx = -3.402823466e+38;
+    for (int kh = 0; kh < pc.K; ++kh) {
+        const int ih = oh * pc.stride - pc.pad + kh;
+        if (ih < 0 || ih >= pc.H) continue;
+        for (int kw = 0; kw < pc.K; ++kw) {
+            const int iw = ow * pc.stride - pc.pad + kw;
+            if (iw < 0 || iw >= pc.W) continue;
+            mx = max(mx, x[x_base + ih * pc.W + iw]);
+        }
+    }
+    y[idx] = mx;
+}

@@ -755,3 +755,60 @@ int owl_context_memory(OwlContext* ctx, uint64_t* allocated, uint64_t* pooled) {
   if (pooled) *pooled = ctx->ctx->pooled_bytes();
   return 0;
 }
+
+OwlTensor* owl_matmul_gguf(OwlTensor* a, OwlTensor* w, int64_t N, int64_t K, int ggml_type) {
+  OWL_CAPI_TRY(check_tensor(a) && check_tensor(w),
+               owl::matmul_gguf(a->tensor, w->tensor, N, K, ggml_type));
+}
+
+int owl_rope_pos(OwlTensor* x, int heads, int head_dim, int pos0, float theta, int mode) {
+  if (!check_tensor(x)) return -1;
+  try {
+    g_error.clear();
+    owl::rope_pos_(x->tensor, heads, head_dim, pos0, theta, mode);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_kv_cache_write(OwlTensor* k, OwlTensor* v, OwlTensor* k_cache, OwlTensor* v_cache,
+                       int pos0) {
+  if (!check_tensor(k) || !check_tensor(v) || !check_tensor(k_cache) || !check_tensor(v_cache))
+    return -1;
+  try {
+    g_error.clear();
+    owl::kv_cache_write_(k->tensor, v->tensor, k_cache->tensor, v_cache->tensor, pos0);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+OwlTensor* owl_attn_kv(OwlTensor* q, OwlTensor* k_cache, OwlTensor* v_cache, int heads,
+                       int kv_heads, int head_dim, int pos0, float scale) {
+  OWL_CAPI_TRY(check_tensor(q) && check_tensor(k_cache) && check_tensor(v_cache),
+               owl::attn_kv(q->tensor, k_cache->tensor, v_cache->tensor, heads, kv_heads, head_dim,
+                            pos0, scale));
+}
+
+OwlTensor* owl_conv2d(OwlTensor* x, OwlTensor* w, OwlTensor* bias, int stride, int pad, int groups,
+                      int act) {
+  OWL_CAPI_TRY(check_tensor(x) && check_tensor(w),
+               owl::conv2d(x->tensor, w->tensor, bias ? &bias->tensor : nullptr, stride, pad,
+                           groups, act));
+}
+
+OwlTensor* owl_maxpool2d(OwlTensor* x, int k, int stride, int pad) {
+  OWL_CAPI_TRY(check_tensor(x), owl::maxpool2d(x->tensor, k, stride, pad));
+}
+
+OwlTensor* owl_upsample2d(OwlTensor* x, int scale) {
+  OWL_CAPI_TRY(check_tensor(x), owl::upsample2d(x->tensor, scale));
+}
+
+OwlTensor* owl_concat_ch(OwlTensor* a, OwlTensor* b) {
+  OWL_CAPI_TRY(check_tensor(a) && check_tensor(b), owl::concat_ch(a->tensor, b->tensor));
+}

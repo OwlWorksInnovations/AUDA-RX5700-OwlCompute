@@ -83,6 +83,19 @@ set(OWL_SHADERS
   mul
   mul_scalar
   matmul_q8
+  matmul_q4k
+  matmul_q6k
+  matmul_q8_0
+  matmul_f16_vec
+  rope_pos
+  kv_cache_write
+  attn_kv
+  im2col
+  dwconv2d
+  bias_act_nchw
+  maxpool2d
+  upsample2d
+  concat2
   cast_f32_to_f16
   cast_f16_to_f32
   sgd

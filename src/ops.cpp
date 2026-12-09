@@ -1808,4 +1808,202 @@ float sum_squares(const std::vector<Tensor>& ts) {
   return v;
 }
 
+Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_t K,
+                   int ggml_type) {
+  expect_float(a, "matmul_gguf");
+  expect_2d(a, "matmul_gguf");
+  const std::int64_t M = a.shape()[0];
+  if (a.shape()[1] != K) fail("matmul_gguf: K mismatch");
+  if (ggml_type == 0) {
+    return matmul(a, w, false, true);
+  }
+  if (ggml_type == 1) {
+    if (M <= 4 && (K % 4) == 0) {
+      Tensor out = make_tensor(a.context_ptr(), {M, N}, DType::Float32, false);
+      struct Push {
+        int M, N, K;
+      } pc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K)};
+      out.context().dispatch("matmul_f16_vec",
+                             {a.buffer().get(), w.buffer().get(), out.buffer().get()}, &pc,
+                             sizeof(pc), ceildiv(static_cast<std::uint32_t>(N), 4u),
+                             static_cast<std::uint32_t>(M));
+      return out;
+    }
+    return matmul(a, w, false, true);
+  }
+  const char* shader = nullptr;
+  if (ggml_type == 8) {
+    if ((K % 32) != 0) fail("matmul_gguf Q8_0 requires K % 32 == 0");
+    shader = "matmul_q8_0";
+  } else if (ggml_type == 12) {
+    if ((K % 256) != 0) fail("matmul_gguf Q4_K requires K % 256 == 0");
+    shader = "matmul_q4k";
+  } else if (ggml_type == 14) {
+    if ((K % 256) != 0) fail("matmul_gguf Q6_K requires K % 256 == 0");
+    shader = "matmul_q6k";
+  } else {
+    fail("matmul_gguf: unsupported ggml_type " + std::to_string(ggml_type));
+  }
+  Tensor out = make_tensor(a.context_ptr(), {M, N}, DType::Float32, false);
+  struct Push {
+    int M, N, K;
+  } pc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K)};
+  out.context().dispatch(shader, {a.buffer().get(), w.buffer().get(), out.buffer().get()}, &pc,
+                         sizeof(pc), ceildiv(static_cast<std::uint32_t>(N), 4u),
+                         static_cast<std::uint32_t>(M));
+  return out;
+}
+
+void rope_pos_(const Tensor& x, int heads, int head_dim, int pos0, float theta, int mode) {
+  expect_float(x, "rope_pos_");
+  expect_2d(x, "rope_pos_");
+  const int T = static_cast<int>(x.shape()[0]);
+  struct Push {
+    int T, heads, dim, pos0;
+    float theta;
+    int mode;
+  } pc{T, heads, head_dim, pos0, theta, mode};
+  x.context().dispatch("rope_pos", {x.buffer().get()}, &pc, sizeof(pc),
+                       ceildiv(static_cast<std::uint32_t>(T * heads * (head_dim / 2)), 256u));
+}
+
+void kv_cache_write_(const Tensor& k, const Tensor& v, const Tensor& k_cache,
+                     const Tensor& v_cache, int pos0) {
+  expect_float(k, "kv_cache_write_");
+  expect_float(v, "kv_cache_write_");
+  expect_2d(k, "kv_cache_write_");
+  const int T = static_cast<int>(k.shape()[0]);
+  const int kv_cols = static_cast<int>(k.shape()[1]);
+  struct Push {
+    int T, kv_cols, pos0;
+  } pc{T, kv_cols, pos0};
+  k.context().dispatch("kv_cache_write",
+                       {k.buffer().get(), v.buffer().get(), k_cache.buffer().get(),
+                        v_cache.buffer().get()},
+                       &pc, sizeof(pc),
+                       ceildiv(static_cast<std::uint32_t>(T * (kv_cols / 2)), 256u));
+}
+
+Tensor attn_kv(const Tensor& q, const Tensor& k_cache, const Tensor& v_cache, int heads,
+               int kv_heads, int head_dim, int pos0, float scale) {
+  expect_float(q, "attn_kv");
+  expect_2d(q, "attn_kv");
+  const int T = static_cast<int>(q.shape()[0]);
+  Tensor out = make_tensor(q.context_ptr(), {T, static_cast<std::int64_t>(heads) * head_dim},
+                           DType::Float32, false);
+  struct Push {
+    int T, H, kv_heads, D, pos0;
+    float scale;
+  } pc{T, heads, kv_heads, head_dim, pos0, scale};
+  out.context().dispatch("attn_kv",
+                         {q.buffer().get(), k_cache.buffer().get(), v_cache.buffer().get(),
+                          out.buffer().get()},
+                         &pc, sizeof(pc), static_cast<std::uint32_t>(T),
+                         static_cast<std::uint32_t>(heads));
+  return out;
+}
+
+Tensor conv2d(const Tensor& x, const Tensor& w, const Tensor* bias, int stride, int pad,
+              int groups, int act) {
+  expect_float(x, "conv2d");
+  if (x.shape().size() != 3 || w.shape().size() != 4) fail("conv2d expects x [C_in,H,W] and w [C_out,C_in/g,KH,KW]");
+  const int C_in = static_cast<int>(x.shape()[0]);
+  const int H = static_cast<int>(x.shape()[1]);
+  const int W = static_cast<int>(x.shape()[2]);
+  const int C_out = static_cast<int>(w.shape()[0]);
+  const int C_per_g = static_cast<int>(w.shape()[1]);
+  const int KH = static_cast<int>(w.shape()[2]);
+  const int KW = static_cast<int>(w.shape()[3]);
+  if (C_per_g * groups != C_in) fail("conv2d: channel/groups mismatch");
+  const int H_out = (H + 2 * pad - KH) / stride + 1;
+  const int W_out = (W + 2 * pad - KW) / stride + 1;
+  const int HW_out = H_out * W_out;
+
+  Tensor y;
+  if (groups == C_in && C_out == C_in && C_per_g == 1) {
+    y = make_tensor(x.context_ptr(), {C_out, H_out, W_out}, DType::Float32, false);
+    struct Push {
+      int C, H, W, KH, KW, stride, pad, H_out, W_out;
+    } pc{C_in, H, W, KH, KW, stride, pad, H_out, W_out};
+    y.context().dispatch("dwconv2d", {x.buffer().get(), w.buffer().get(), y.buffer().get()}, &pc,
+                         sizeof(pc), ceildiv(static_cast<std::uint32_t>(C_out * HW_out), 256u));
+  } else if (groups == 1) {
+    const int K = C_in * KH * KW;
+    Tensor w2d = reshape(w, {C_out, K});
+    Tensor col;
+    if (KH == 1 && KW == 1 && stride == 1 && pad == 0) {
+      col = reshape(x, {K, HW_out});
+    } else {
+      col = make_tensor(x.context_ptr(), {K, HW_out}, DType::Float32, false);
+      struct Push {
+        int C, H, W, KH, KW, stride, pad, H_out, W_out;
+      } pc{C_in, H, W, KH, KW, stride, pad, H_out, W_out};
+      col.context().dispatch("im2col", {x.buffer().get(), col.buffer().get()}, &pc, sizeof(pc),
+                             ceildiv(static_cast<std::uint32_t>(K * HW_out), 256u));
+    }
+    y = reshape(matmul(w2d, col, false, false), {C_out, H_out, W_out});
+  } else {
+    fail("conv2d: only groups==1 and depthwise (groups==C_in) are supported");
+  }
+
+  if (bias != nullptr || act != 0) {
+    struct Push {
+      int C, HW, has_bias, act;
+    } pc{C_out, HW_out, bias != nullptr ? 1 : 0, act};
+    const Buffer* bbuf = bias ? bias->buffer().get() : y.buffer().get();
+    y.context().dispatch("bias_act_nchw", {y.buffer().get(), bbuf}, &pc, sizeof(pc),
+                         ceildiv(static_cast<std::uint32_t>(C_out * HW_out), 256u));
+  }
+  return y;
+}
+
+Tensor maxpool2d(const Tensor& x, int k, int stride, int pad) {
+  expect_float(x, "maxpool2d");
+  if (x.shape().size() != 3) fail("maxpool2d expects x [C,H,W]");
+  const int C = static_cast<int>(x.shape()[0]);
+  const int H = static_cast<int>(x.shape()[1]);
+  const int W = static_cast<int>(x.shape()[2]);
+  const int H_out = (H + 2 * pad - k) / stride + 1;
+  const int W_out = (W + 2 * pad - k) / stride + 1;
+  Tensor y = make_tensor(x.context_ptr(), {C, H_out, W_out}, DType::Float32, false);
+  struct Push {
+    int C, H, W, K, stride, pad, H_out, W_out;
+  } pc{C, H, W, k, stride, pad, H_out, W_out};
+  y.context().dispatch("maxpool2d", {x.buffer().get(), y.buffer().get()}, &pc, sizeof(pc),
+                       ceildiv(static_cast<std::uint32_t>(C * H_out * W_out), 256u));
+  return y;
+}
+
+Tensor upsample2d(const Tensor& x, int scale) {
+  expect_float(x, "upsample2d");
+  if (x.shape().size() != 3) fail("upsample2d expects x [C,H,W]");
+  const int C = static_cast<int>(x.shape()[0]);
+  const int H = static_cast<int>(x.shape()[1]);
+  const int W = static_cast<int>(x.shape()[2]);
+  Tensor y = make_tensor(x.context_ptr(), {C, H * scale, W * scale}, DType::Float32, false);
+  struct Push {
+    int C, H, W, scale;
+  } pc{C, H, W, scale};
+  y.context().dispatch("upsample2d", {x.buffer().get(), y.buffer().get()}, &pc, sizeof(pc),
+                       ceildiv(static_cast<std::uint32_t>(C * H * scale * W * scale), 256u));
+  return y;
+}
+
+Tensor concat_ch(const Tensor& a, const Tensor& b) {
+  expect_float(a, "concat_ch");
+  expect_float(b, "concat_ch");
+  if (a.shape().size() != 3 || b.shape().size() != 3 || a.shape()[1] != b.shape()[1] || a.shape()[2] != b.shape()[2])
+    fail("concat_ch expects [C1,H,W] and [C2,H,W] with matching H,W");
+  const int na = static_cast<int>(a.numel());
+  const int nb = static_cast<int>(b.numel());
+  Tensor y = make_tensor(a.context_ptr(), {a.shape()[0] + b.shape()[0], a.shape()[1], a.shape()[2]},
+                         DType::Float32, false);
+  struct Push {
+    int na, nb;
+  } pc{na, nb};
+  y.context().dispatch("concat2", {a.buffer().get(), b.buffer().get(), y.buffer().get()}, &pc,
+                       sizeof(pc), ceildiv(static_cast<std::uint32_t>(na + nb), 256u));
+  return y;
+}
+
 }  // namespace owl

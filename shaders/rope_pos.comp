@@ -1,0 +1,43 @@
+#version 450
+
+// In-place rotary embedding at explicit starting position `pos0`:
+// x [T, heads * head_dim] fp32; token t gets position pos0 + t.
+// mode == 0: rotate-half (NeoX / Qwen2 / Llama HF); mode == 1: interleaved pairs.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer X { float x[]; };
+
+layout(push_constant) uniform Push {
+    int T;
+    int heads;
+    int dim;
+    int pos0;
+    float theta;
+    int mode;
+} pc;
+
+void main() {
+    const int half_dim = pc.dim >> 1;
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.T * pc.heads * half_dim) return;
+    const int i = idx % half_dim;
+    const int h = (idx / half_dim) % pc.heads;
+    const int t = idx / (half_dim * pc.heads);
+    const float pos = float(pc.pos0 + t);
+    const float inv_freq = 1.0 / pow(pc.theta, float(2 * i) / float(pc.dim));
+    const float angle = pos * inv_freq;
+    const float c = cos(angle);
+    const float s = sin(angle);
+    const int base = (t * pc.heads + h) * pc.dim;
+    if (pc.mode == 0) {
+        const float x1 = x[base + i];
+        const float x2 = x[base + i + half_dim];
+        x[base + i] = x1 * c - x2 * s;
+        x[base + i + half_dim] = x2 * c + x1 * s;
+    } else {
+        const float x1 = x[base + 2 * i];
+        const float x2 = x[base + 2 * i + 1];
+        x[base + 2 * i] = x1 * c - x2 * s;
+        x[base + 2 * i + 1] = x2 * c + x1 * s;
+    }
+}

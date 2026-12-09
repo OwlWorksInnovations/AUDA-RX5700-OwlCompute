@@ -1,0 +1,30 @@
+#version 450
+
+// Nearest-neighbor 2D upsampling for NCHW (batch=1):
+// x [C, H, W] -> y [C, H * scale, W * scale].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int C;
+    int H;
+    int W;
+    int scale;
+} pc;
+
+void main() {
+    const int ho = pc.H * pc.scale;
+    const int wo = pc.W * pc.scale;
+    const int hw_o = ho * wo;
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.C * hw_o) return;
+    const int c = idx / hw_o;
+    const int rem = idx - c * hw_o;
+    const int oh = rem / wo;
+    const int ow = rem - oh * wo;
+    const int ih = oh / pc.scale;
+    const int iw = ow / pc.scale;
+    y[idx] = x[(c * pc.H + ih) * pc.W + iw];
+}

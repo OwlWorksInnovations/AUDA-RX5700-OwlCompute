@@ -831,3 +831,91 @@ def lora_add(y: Tensor, ax: Tensor, b: Tensor, scale: float) -> Tensor:
     ptr = _check_handle(_lib.owl_lora_add(y._ptr, ax._ptr, b._ptr, float(scale)), "lora_add")
     return Tensor._from_ptr(ptr, y._ctx, y.shape, np.float32,
                             y._requires_grad or ax._requires_grad or b._requires_grad)
+
+
+_lib.owl_matmul_gguf.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                                 ctypes.c_int64, ctypes.c_int]
+_lib.owl_matmul_gguf.restype = ctypes.c_void_p
+_lib.owl_rope_pos.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                              ctypes.c_float, ctypes.c_int]
+_lib.owl_rope_pos.restype = ctypes.c_int
+_lib.owl_kv_cache_write.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                    ctypes.c_void_p, ctypes.c_int]
+_lib.owl_kv_cache_write.restype = ctypes.c_int
+_lib.owl_attn_kv.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+_lib.owl_attn_kv.restype = ctypes.c_void_p
+
+
+def matmul_gguf(a: Tensor, w: Tensor, N: int, K: int, ggml_type: int) -> Tensor:
+    """a [M, K] (fp32) @ dequant(w [N, K])^T for GGML type 0=F32, 1=F16, 8=Q8_0, 12=Q4_K, 14=Q6_K."""
+    ptr = _check_handle(_lib.owl_matmul_gguf(a._ptr, w._ptr, int(N), int(K), int(ggml_type)),
+                        "matmul_gguf")
+    return Tensor._from_ptr(ptr, a._ctx, (a.shape[0], int(N)), np.float32, False)
+
+
+def rope_pos_(x: Tensor, heads: int, head_dim: int, pos0: int, theta: float, mode: int = 0) -> None:
+    """In-place rotary embedding at explicit starting position pos0 (mode 0=NeoX, 1=interleaved)."""
+    _check_rc(_lib.owl_rope_pos(x._ptr, int(heads), int(head_dim), int(pos0), float(theta),
+                                int(mode)), "rope_pos")
+
+
+def kv_cache_write_(k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, pos0: int) -> None:
+    """Write fp32 K, V [T, kv_cols] into fp16 KV cache [max_seq, kv_cols] at row pos0."""
+    _check_rc(_lib.owl_kv_cache_write(k._ptr, v._ptr, k_cache._ptr, v_cache._ptr, int(pos0)),
+              "kv_cache_write")
+
+
+def attn_kv(q: Tensor, k_cache: Tensor, v_cache: Tensor, heads: int, kv_heads: int,
+            head_dim: int, pos0: int, scale: float) -> Tensor:
+    """Causal GQA attention over fp16 KV cache [0..pos0+t] -> fp32 [T, heads*head_dim]."""
+    ptr = _check_handle(_lib.owl_attn_kv(q._ptr, k_cache._ptr, v_cache._ptr, int(heads),
+                                         int(kv_heads), int(head_dim), int(pos0), float(scale)),
+                        "attn_kv")
+    return Tensor._from_ptr(ptr, q._ctx, (q.shape[0], int(heads) * int(head_dim)), np.float32, False)
+
+
+_lib.owl_conv2d.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                            ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_lib.owl_conv2d.restype = ctypes.c_void_p
+_lib.owl_maxpool2d.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+_lib.owl_maxpool2d.restype = ctypes.c_void_p
+_lib.owl_upsample2d.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_lib.owl_upsample2d.restype = ctypes.c_void_p
+_lib.owl_concat_ch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+_lib.owl_concat_ch.restype = ctypes.c_void_p
+
+
+def conv2d(x: Tensor, w: Tensor, bias: Optional[Tensor] = None, stride: int = 1, pad: int = 0,
+           groups: int = 1, act: int = 0) -> Tensor:
+    """NCHW Conv2D (batch=1): x [C_in,H,W], w [C_out,C_in/g,KH,KW], act: 0=none, 1=SiLU, 2=Sigmoid."""
+    C_out, _, KH, KW = w.shape
+    _, H, W = x.shape
+    ho = (H + 2 * pad - KH) // stride + 1
+    wo = (W + 2 * pad - KW) // stride + 1
+    ptr = _check_handle(_lib.owl_conv2d(x._ptr, w._ptr, bias._ptr if bias is not None else None,
+                                        int(stride), int(pad), int(groups), int(act)), "conv2d")
+    return Tensor._from_ptr(ptr, x._ctx, (C_out, ho, wo), np.float32, False)
+
+
+def maxpool2d(x: Tensor, k: int, stride: int, pad: int = 0) -> Tensor:
+    """NCHW MaxPool2D (batch=1): x [C,H,W] -> [C,H_out,W_out]."""
+    C, H, W = x.shape
+    ho = (H + 2 * pad - k) // stride + 1
+    wo = (W + 2 * pad - k) // stride + 1
+    ptr = _check_handle(_lib.owl_maxpool2d(x._ptr, int(k), int(stride), int(pad)), "maxpool2d")
+    return Tensor._from_ptr(ptr, x._ctx, (C, ho, wo), np.float32, False)
+
+
+def upsample2d(x: Tensor, scale: int = 2) -> Tensor:
+    """NCHW nearest-neighbor 2D upsample (batch=1): x [C,H,W] -> [C,H*s,W*s]."""
+    C, H, W = x.shape
+    ptr = _check_handle(_lib.owl_upsample2d(x._ptr, int(scale)), "upsample2d")
+    return Tensor._from_ptr(ptr, x._ctx, (C, H * scale, W * scale), np.float32, False)
+
+
+def concat_ch(a: Tensor, b: Tensor) -> Tensor:
+    """Concatenate two NCHW tensors along channel dim: [C1,H,W] + [C2,H,W] -> [C1+C2,H,W]."""
+    ptr = _check_handle(_lib.owl_concat_ch(a._ptr, b._ptr), "concat_ch")
+    return Tensor._from_ptr(ptr, a._ctx, (a.shape[0] + b.shape[0], a.shape[1], a.shape[2]),
+                            np.float32, False)

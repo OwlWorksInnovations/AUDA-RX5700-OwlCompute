@@ -1,0 +1,42 @@
+#version 450
+
+// im2col for NCHW (batch=1): x [C_in, H, W] -> col [C_in * KH * KW, H_out * W_out].
+// Enables Conv2D via a single NCHW matmul: Y [C_out, HW_out] = W [C_out, K] @ col [K, HW_out].
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Col { float col[]; };
+
+layout(push_constant) uniform Push {
+    int C;
+    int H;
+    int W;
+    int KH;
+    int KW;
+    int stride;
+    int pad;
+    int H_out;
+    int W_out;
+} pc;
+
+void main() {
+    const int hw_out = pc.H_out * pc.W_out;
+    const int k_tot = pc.C * pc.KH * pc.KW;
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= k_tot * hw_out) return;
+    const int col_r = idx / hw_out;
+    const int col_c = idx - col_r * hw_out;
+    const int ow = col_c % pc.W_out;
+    const int oh = col_c / pc.W_out;
+    const int kw = col_r % pc.KW;
+    const int rem = col_r / pc.KW;
+    const int kh = rem % pc.KH;
+    const int c = rem / pc.KH;
+    const int ih = oh * pc.stride - pc.pad + kh;
+    const int iw = ow * pc.stride - pc.pad + kw;
+    float v = 0.0;
+    if (ih >= 0 && ih < pc.H && iw >= 0 && iw < pc.W) {
+        v = x[(c * pc.H + ih) * pc.W + iw];
+    }
+    col[idx] = v;
+}

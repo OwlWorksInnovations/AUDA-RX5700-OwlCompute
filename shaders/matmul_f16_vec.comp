@@ -1,0 +1,41 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Fast wave32 matvec / small-M matmul for FP16 row-major weights W [N, K]:
+// C[M, N] = A[M, K] (fp32) * W[N, K]^T (fp16). K must be a multiple of 8.
+// 1 wave32 per output column, 4 waves (128 threads) per workgroup.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer W2 { uvec2 w2[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+} pc;
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);  // 0..31
+    const int wy = int(gl_LocalInvocationID.y);    // 0..3
+    const int col = int(gl_WorkGroupID.x) * 4 + wy;
+    const int row = int(gl_WorkGroupID.y);
+    if (col >= pc.N || row >= pc.M) return;
+
+    const int K4 = pc.K >> 2;
+    const int a_row = row * K4;
+    const int w_row = col * K4;
+
+    float acc = 0.0;
+    for (int k4 = lane; k4 < K4; k4 += 32) {
+        const vec4 av = a4[a_row + k4];
+        const uvec2 wv = w2[w_row + k4];
+        const vec2 w01 = unpackHalf2x16(wv.x);
+        const vec2 w23 = unpackHalf2x16(wv.y);
+        acc = fma(av.x, w01.x, fma(av.y, w01.y, fma(av.z, w23.x, fma(av.w, w23.y, acc))));
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);
+    if (lane == 0) c[row * pc.N + col] = acc;
+}

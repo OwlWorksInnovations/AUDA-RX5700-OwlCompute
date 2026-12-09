@@ -34,6 +34,20 @@ in the library, so there is no shader tooling at run time.
   scales) used by the QLoRA path. Gradients stay FP32.
 - **MLP and transformer training** with deterministic tasks and CPU references
   for correctness checks.
+- **GGUF inference + GPU KV cache (`python/owlcompute/gguf.py`, `examples/run_gguf.py`)**:
+  zero-dependency GGUF v2/v3 parser, raw quantized weight storage directly in
+  VRAM (`Q4_K`, `Q6_K`, `Q8_0`, `F16`, `F32` — `matmul_q4k`, `matmul_q6k`,
+  `matmul_q8_0`, `matmul_f16_vec`), causal GQA KV-cache attention (`attn_kv`,
+  `kv_cache_write`, `rope_pos`), and on-the-fly PEFT or `.gguf` LoRA adapter
+  overlay for Qwen2/2.5, Llama, Mistral, and SmolLM models.
+- **YOLO / PyTorch CNN acceleration (`python/owlcompute/yolo.py`, `examples/run_yolo.py`)**:
+  GPU `conv2d` (`im2col` + packed-fp16/reg128 GEMM, zero-copy `1×1`, and
+  depthwise `dwconv2d`), fused `bias_act_nchw` (SiLU/Sigmoid), `maxpool2d`,
+  `upsample2d`, and `concat_ch`, with automatic Conv+BN folding for Ultralytics
+  YOLOv8 / YOLOv11 `.pt` models.
+- **Universal LoRA (`python/owlcompute/lora.py`)**: `OwlLoRALinear` (FP16,
+  FP32, and INT8 QLoRA with PEFT safetensors save/load), `GGUFModel.load_lora`
+  (PEFT or `.gguf` LoRA), and `merge_conv_lora` for YOLO/CNN models.
 - **Fused Qwen2.5 C++ layer (`owl::QwenLayer`)**: merged QKV / gate-up
   projections, fused GEMM+LoRA+SiLU epilogue kernels (`gemm_ql*`, compile-time
   `TRANSB`, 8x4 wave32 tile mapping, Split-K=3 for `N=1536` tail waves),

@@ -1,0 +1,82 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// C[M, N] = A[M, K] * dequant(W_q4k[N, K])^T
+// GGML Q4_K: 256 elements per super-block = 144 bytes = 36 uint32 words:
+//   w[0]: f16 d (lo16), f16 dmin (hi16)
+//   w[1..3]: 12 bytes of packed 6-bit scales/mins for 8 sub-blocks of 32
+//   w[4..35]: 128 bytes of 4-bit quants (4 chunks of 32 bytes = 64 elements)
+// 1 wave32 per output column, 4 waves (128 threads) per workgroup.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer W { uint w[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+} pc;
+
+uint get_byte(uint b0, uint b1, uint b2, int idx) {
+    const int wi = idx >> 2;
+    const uint word = wi == 0 ? b0 : (wi == 1 ? b1 : b2);
+    return (word >> ((idx & 3) * 8)) & 0xFFu;
+}
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);  // 0..31
+    const int wy = int(gl_LocalInvocationID.y);    // 0..3
+    const int col = int(gl_WorkGroupID.x) * 4 + wy;
+    const int row = int(gl_WorkGroupID.y);
+    if (col >= pc.N || row >= pc.M) return;
+
+    const int nb = pc.K >> 8;  // K / 256
+    const int a_row = row * pc.K;
+    const int w_row = col * nb * 36;
+
+    float acc = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        const int wb = w_row + b * 36;
+        const vec2 dm = unpackHalf2x16(w[wb]);
+        const float d = dm.x;
+        const float dmin = dm.y;
+        const uint s0 = w[wb + 1];
+        const uint s1 = w[wb + 2];
+        const uint s2 = w[wb + 3];
+
+        const int kbase = a_row + (b << 8);
+        // 4 chunks of 64 elements (32 bytes = 8 uint32 words each).
+        // Lane l reads byte l of each 32-byte chunk (low nibble -> +0..31, high -> +32..63).
+        const int word_in_chunk = lane >> 2;
+        const int shift_in_word = (lane & 3) * 8;
+
+        for (int ch = 0; ch < 4; ++ch) {
+            const int j0 = ch * 2;
+            const int j1 = ch * 2 + 1;
+            uint sc0, m0, sc1, m1;
+            if (j0 < 4) {
+                sc0 = get_byte(s0, s1, s2, j0) & 63u;
+                m0  = get_byte(s0, s1, s2, j0 + 4) & 63u;
+                sc1 = get_byte(s0, s1, s2, j1) & 63u;
+                m1  = get_byte(s0, s1, s2, j1 + 4) & 63u;
+            } else {
+                sc0 = (get_byte(s0, s1, s2, j0 + 4) & 15u) | ((get_byte(s0, s1, s2, j0 - 4) >> 6) << 4);
+                m0  = (get_byte(s0, s1, s2, j0 + 4) >> 4)  | ((get_byte(s0, s1, s2, j0) >> 6) << 4);
+                sc1 = (get_byte(s0, s1, s2, j1 + 4) & 15u) | ((get_byte(s0, s1, s2, j1 - 4) >> 6) << 4);
+                m1  = (get_byte(s0, s1, s2, j1 + 4) >> 4)  | ((get_byte(s0, s1, s2, j1) >> 6) << 4);
+            }
+            const uint qword = w[wb + 4 + ch * 8 + word_in_chunk];
+            const uint qb = (qword >> shift_in_word) & 0xFFu;
+            const float qlo = float(qb & 0xFu);
+            const float qhi = float(qb >> 4);
+            const int k0 = kbase + ch * 64 + lane;
+            acc = fma(a[k0],      fma(d * float(sc0), qlo, -dmin * float(m0)), acc);
+            acc = fma(a[k0 + 32], fma(d * float(sc1), qhi, -dmin * float(m1)), acc);
+        }
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);
+    if (lane == 0) c[row * pc.N + col] = acc;
+}

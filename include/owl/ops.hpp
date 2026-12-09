@@ -129,4 +129,27 @@ void adam_step(const Tensor& param, const Tensor& grad, const Tensor& m, const T
 // Sum of squares of all elements of the float32 tensors (one download).
 float sum_squares(const std::vector<Tensor>& ts);
 
+// ---- GGUF quantized inference & KV-cache ops ----
+// C[M,N] = A[M,K] (fp32) * dequant(W[N,K])^T.
+// ggml_type: 0=F32, 1=F16, 8=Q8_0, 12=Q4_K, 14=Q6_K.
+Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_t K,
+                   int ggml_type);
+// In-place rotary embedding at explicit starting position pos0 (mode 0=NeoX, 1=interleaved).
+void rope_pos_(const Tensor& x, int heads, int head_dim, int pos0, float theta, int mode = 0);
+// Write fp32 K, V [T, kv_heads*head_dim] into fp16 KV cache [max_seq, kv_heads*head_dim] at pos0.
+void kv_cache_write_(const Tensor& k, const Tensor& v, const Tensor& k_cache,
+                     const Tensor& v_cache, int pos0);
+// Causal GQA attention over fp16 KV cache [0..pos0+t] -> fp32 [T, heads*head_dim].
+Tensor attn_kv(const Tensor& q, const Tensor& k_cache, const Tensor& v_cache, int heads,
+               int kv_heads, int head_dim, int pos0, float scale);
+
+// ---- Vision / CNN ops (NCHW, batch=1, fp32) ----
+// x [C_in, H, W], w [C_out, C_in/groups, KH, KW], optional bias [C_out].
+// act: 0=none, 1=SiLU, 2=Sigmoid.
+Tensor conv2d(const Tensor& x, const Tensor& w, const Tensor* bias, int stride, int pad,
+              int groups = 1, int act = 0);
+Tensor maxpool2d(const Tensor& x, int k, int stride, int pad);
+Tensor upsample2d(const Tensor& x, int scale = 2);
+Tensor concat_ch(const Tensor& a, const Tensor& b);
+
 }  // namespace owl

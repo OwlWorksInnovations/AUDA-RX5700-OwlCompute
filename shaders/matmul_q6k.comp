@@ -1,0 +1,74 @@
+#version 450
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// C[M, N] = A[M, K] * dequant(W_q6k[N, K])^T
+// GGML Q6_K: 256 elements per super-block = 210 bytes:
+//   [0..127]:   uint8_t ql[128]
+//   [128..191]: uint8_t qh[64]
+//   [192..207]: int8_t  scales[16]
+//   [208..209]: f16     d
+// 1 wave32 per output column, 4 waves (128 threads) per workgroup.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer W { uint8_t w[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+} pc;
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);  // 0..31
+    const int wy = int(gl_LocalInvocationID.y);    // 0..3
+    const int col = int(gl_WorkGroupID.x) * 4 + wy;
+    const int row = int(gl_WorkGroupID.y);
+    if (col >= pc.N || row >= pc.M) return;
+
+    const int nb = pc.K >> 8;  // K / 256
+    const int a_row = row * pc.K;
+    const int w_row = col * nb * 210;
+    const int is = lane >> 4;  // 0 for lane 0..15, 1 for lane 16..31
+
+    float acc = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        const int wb = w_row + b * 210;
+        const uint d_bits = uint(w[wb + 208]) | (uint(w[wb + 209]) << 8);
+        const float d = unpackHalf2x16(d_bits).x;
+        const int kbase = a_row + (b << 8);
+
+        for (int h = 0; h < 2; ++h) {
+            const int ql_off = wb + h * 64 + lane;
+            const int qh_off = wb + 128 + h * 32 + lane;
+            const int sc_off = wb + 192 + h * 8 + is;
+
+            const uint ql0 = uint(w[ql_off]);
+            const uint ql1 = uint(w[ql_off + 32]);
+            const uint qhv = uint(w[qh_off]);
+
+            const float q1 = float(int((ql0 & 0xFu) | (((qhv >> 0) & 3u) << 4)) - 32);
+            const float q2 = float(int((ql1 & 0xFu) | (((qhv >> 2) & 3u) << 4)) - 32);
+            const float q3 = float(int((ql0 >> 4)   | (((qhv >> 4) & 3u) << 4)) - 32);
+            const float q4 = float(int((ql1 >> 4)   | (((qhv >> 6) & 3u) << 4)) - 32);
+
+            const float sc0 = float(int8_t(w[sc_off + 0]));
+            const float sc2 = float(int8_t(w[sc_off + 2]));
+            const float sc4 = float(int8_t(w[sc_off + 4]));
+            const float sc6 = float(int8_t(w[sc_off + 6]));
+
+            const int k0 = kbase + h * 128 + lane;
+            float s = a[k0 + 0]  * (sc0 * q1)
+                    + a[k0 + 32] * (sc2 * q2)
+                    + a[k0 + 64] * (sc4 * q3)
+                    + a[k0 + 96] * (sc6 * q4);
+            acc = fma(d, s, acc);
+        }
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);
+    if (lane == 0) c[row * pc.N + col] = acc;
+}
