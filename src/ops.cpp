@@ -1877,7 +1877,7 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
     cols_per_wg = 4u;
   } else if (ggml_type == 14) {
     if ((K % 256) != 0) fail("matmul_gguf Q6_K requires K % 256 == 0");
-    shader = (N >= 8192 && K <= 2048) ? "matmul_q6k_wide" : "matmul_q6k";
+    shader = (N >= 8192 && K <= 4096) ? "matmul_q6k_wide" : "matmul_q6k";
     cols_per_wg = 4u;
   } else {
     fail("matmul_gguf: unsupported ggml_type " + std::to_string(ggml_type));

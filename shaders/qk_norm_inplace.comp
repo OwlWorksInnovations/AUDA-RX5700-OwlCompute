@@ -1,0 +1,56 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// In-place per-head RMSNorm for Qwen3 QK-Norm (works for both T=1 decode and T>1 prefill):
+// Q [T, H * D], K [T, kv_heads * D], q_norm [D], k_norm [D].
+// Grid: (H + kv_heads, T, 1), local_size = (32, 1, 1) -> 1 wave per head!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Q4 { vec4 q4[]; };
+layout(std430, binding = 1) buffer K4 { vec4 k4[]; };
+layout(std430, binding = 2) readonly buffer QN4 { vec4 qn4[]; };
+layout(std430, binding = 3) readonly buffer KN4 { vec4 kn4[]; };
+
+layout(push_constant) uniform Push {
+    int T;
+    int H;
+    int kv_heads;
+    int D;       // head_dim (multiple of 4, up to 256)
+    float eps;
+} pc;
+
+void main() {
+    const int head = int(gl_WorkGroupID.x);
+    const int t = int(gl_WorkGroupID.y);
+    const int lane = int(gl_LocalInvocationID.x);
+    if (t >= pc.T || head >= pc.H + pc.kv_heads) return;
+
+    const int d4 = pc.D >> 2;
+    const bool is_q = (head < pc.H);
+    const int h = is_q ? head : (head - pc.H);
+    const int base4 = is_q ? ((t * pc.H + h) * d4) : ((t * pc.kv_heads + h) * d4);
+
+    if (d4 == 32) {
+        // Fast path for D=128: 1 vec4 per lane, zero loops!
+        vec4 v = is_q ? q4[base4 + lane] : k4[base4 + lane];
+        float s = subgroupAdd(dot(v, v));
+        float r = inversesqrt(s / 128.0 + pc.eps);
+        vec4 g = is_q ? qn4[lane] : kn4[lane];
+        if (is_q) q4[base4 + lane] = v * (r * g);
+        else      k4[base4 + lane] = v * (r * g);
+        return;
+    }
+
+    float s = 0.0;
+    for (int j = lane; j < d4; j += 32) {
+        vec4 v = is_q ? q4[base4 + j] : k4[base4 + j];
+        s += dot(v, v);
+    }
+    float r = inversesqrt(subgroupAdd(s) / float(pc.D) + pc.eps);
+    for (int j = lane; j < d4; j += 32) {
+        vec4 v = is_q ? q4[base4 + j] : k4[base4 + j];
+        vec4 g = is_q ? qn4[j] : kn4[j];
+        if (is_q) q4[base4 + j] = v * (r * g);
+        else      k4[base4 + j] = v * (r * g);
+    }
+}

@@ -99,6 +99,7 @@ set(OWL_SHADERS
   dequant_q8_0_f16
   rope_pos
   rope_kv_write
+  qk_norm_inplace
   kv_cache_write
   attn_kv
   attn_kv_split

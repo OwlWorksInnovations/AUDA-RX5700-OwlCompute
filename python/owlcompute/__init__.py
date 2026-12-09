@@ -962,7 +962,8 @@ class GGUFRunner:
         ), "gguf_runner_create")
 
     def set_layer(self, idx: int, tensors: Sequence[Optional[Tensor]], types: Sequence[int]) -> None:
-        arr = (ctypes.c_void_p * 15)(*[t._ptr if t is not None else None for t in tensors])
+        padded = list(tensors) + [None] * max(0, 17 - len(tensors))
+        arr = (ctypes.c_void_p * 17)(*[t._ptr if t is not None else None for t in padded[:17]])
         tarr = (ctypes.c_int * 7)(*[int(x) for x in types])
         _check_rc(_lib.owl_gguf_runner_set_layer(self._ptr, idx, arr, tarr), "gguf_runner_set_layer")
 

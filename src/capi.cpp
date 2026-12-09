@@ -825,6 +825,7 @@ struct OwlGGUFRunner {
 
   struct Layer {
     owl::Tensor ln1, ln2, wq, bq, wk, bk, wv, bv, wo, bo, wgate, wup, wdown, kc, vc;
+    owl::Tensor q_norm, k_norm;
     int tq = 0, tk = 0, tv = 0, to = 0, tgate = 0, tup = 0, tdown = 0;
   };
   std::vector<Layer> layers;
@@ -858,7 +859,7 @@ void dispatch_gguf_mv(owl::Context& ctx, const owl::Tensor& a, const owl::Tensor
     }
     cols_per_wg = 4;
   } else if (gtype == 14) {
-    sh = (N >= 8192 && K <= 2048) ? "matmul_q6k_wide" : "matmul_q6k";
+    sh = (N >= 8192 && K <= 4096) ? "matmul_q6k_wide" : "matmul_q6k";
     cols_per_wg = 4;
   }
   struct Push { int M, N, K, has_bias; } pc{1, N, K, bias.valid() ? 1 : 0};
@@ -944,6 +945,7 @@ int owl_gguf_runner_set_layer(OwlGGUFRunner* r, int idx, OwlTensor* const* tenso
   L.wo = get(8);   L.bo = get(9);
   L.wgate = get(10); L.wup = get(11); L.wdown = get(12);
   L.kc = get(13);  L.vc = get(14);
+  L.q_norm = get(15); L.k_norm = get(16);
   L.tq = types[0]; L.tk = types[1]; L.tv = types[2]; L.to = types[3];
   L.tgate = types[4]; L.tup = types[5]; L.tdown = types[6];
   return 0;
@@ -1002,6 +1004,15 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
       dispatch_gguf_mv(ctx, r->xn, L.wq, r->q, L.bq, q_cols, H, L.tq, &r->xn_f16);
       dispatch_gguf_mv(ctx, r->xn, L.wk, r->k, L.bk, kv_cols, H, L.tk, &r->xn_f16);
       dispatch_gguf_mv(ctx, r->xn, L.wv, r->v, L.bv, kv_cols, H, L.tv, &r->xn_f16);
+    }
+
+    if (L.q_norm.valid() && L.k_norm.valid()) {
+      struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{1, nH, nKV, D, r->eps};
+      ctx.dispatch("qk_norm_inplace",
+                   {r->q.buffer().get(), r->k.buffer().get(), L.q_norm.buffer().get(),
+                    L.k_norm.buffer().get()},
+                   &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV), 1u, 1u,
+                   (1u << 0) | (1u << 1));
     }
 
     struct RopeKvPush { int H, kv_heads, dim, pos0; float theta; int mode; };
@@ -1164,6 +1175,14 @@ int owl_gguf_prefill(OwlGGUFRunner* r, const int* token_ids, int T, int pos0, fl
       owl::Tensor q = owl::matmul_gguf(xn, L.wq, q_cols, H, L.tq, L.bq.valid() ? &L.bq : nullptr);
       owl::Tensor k = owl::matmul_gguf(xn, L.wk, kv_cols, H, L.tk, L.bk.valid() ? &L.bk : nullptr);
       owl::Tensor v = owl::matmul_gguf(xn, L.wv, kv_cols, H, L.tv, L.bv.valid() ? &L.bv : nullptr);
+      if (L.q_norm.valid() && L.k_norm.valid()) {
+        struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{T, nH, nKV, D, r->eps};
+        ctx.dispatch("qk_norm_inplace",
+                     {q.buffer().get(), k.buffer().get(), L.q_norm.buffer().get(),
+                      L.k_norm.buffer().get()},
+                     &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV),
+                     static_cast<std::uint32_t>(T), 1u, (1u << 0) | (1u << 1));
+      }
       owl::rope_pos_(q, nH, D, pos0, r->theta, r->rope_mode);
       owl::rope_pos_(k, nKV, D, pos0, r->theta, r->rope_mode);
       owl::kv_cache_write_(k, v, L.kc, L.vc, pos0);

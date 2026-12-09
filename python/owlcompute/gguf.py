@@ -286,6 +286,10 @@ class GGUFLayer:
         self.wdown = GGUFLinear(ctx, gf, f"{p}.ffn_down.weight")
         self.k_cache = ctx.zeros((max_seq, kv_heads * head_dim), dtype=np.float16)
         self.v_cache = ctx.zeros((max_seq, kv_heads * head_dim), dtype=np.float16)
+        qn_name = f"{p}.attn_q_norm.weight"
+        kn_name = f"{p}.attn_k_norm.weight"
+        self.q_norm = ctx.tensor(gf.tensors[qn_name].shape, data=gf.f32_array(qn_name)) if qn_name in gf.tensors else None
+        self.k_norm = ctx.tensor(gf.tensors[kn_name].shape, data=gf.f32_array(kn_name)) if kn_name in gf.tensors else None
 
 
 class GGUFModel:
@@ -308,8 +312,8 @@ class GGUFModel:
                                             self.hidden // self.heads))
             self.eps = float(gf.meta.get(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6))
             self.theta = float(gf.meta.get(f"{arch}.rope.freq_base", 10000.0))
-            # Qwen2 uses NeoX rotate-half (mode=0); Llama/Mistral GGUF uses interleaved (mode=1)
-            self.rope_mode = 0 if arch in ("qwen2", "qwen2moe", "gemma", "gemma2") else 1
+            # Qwen2/Qwen3/Gemma use NeoX rotate-half (mode=0); Llama/Mistral GGUF use interleaved (mode=1)
+            self.rope_mode = 0 if arch in ("qwen2", "qwen2moe", "qwen3", "qwen3moe", "gemma", "gemma2") else 1
             self.scale = 1.0 / math.sqrt(self.head_dim)
             self.eos_id = int(gf.meta.get("tokenizer.ggml.eos_token_id", 2))
             self.bos_id = int(gf.meta.get("tokenizer.ggml.bos_token_id", 1))
@@ -351,7 +355,8 @@ class GGUFModel:
                     r.set_layer(
                         i,
                         [L.ln1, L.ln2, L.wq.w, L.wq.bias, L.wk.w, L.wk.bias, L.wv.w, L.wv.bias,
-                         L.wo.w, L.wo.bias, L.wgate.w, L.wup.w, L.wdown.w, L.k_cache, L.v_cache],
+                         L.wo.w, L.wo.bias, L.wgate.w, L.wup.w, L.wdown.w, L.k_cache, L.v_cache,
+                         L.q_norm, L.k_norm],
                         [L.wq.ggml_type, L.wk.ggml_type, L.wv.ggml_type, L.wo.ggml_type,
                          L.wgate.ggml_type, L.wup.ggml_type, L.wdown.ggml_type],
                     )
