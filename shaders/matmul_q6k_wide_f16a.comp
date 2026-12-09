@@ -1,0 +1,95 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Fast RX 5700 wave32 Q6_K matvec taking pre-swizzled FP16 A (`uvec2` per 4 elems):
+// - 8 lanes per super-block -> 4 super-blocks in parallel (b += 4)
+// - 64 threads (2 waves/WG = 2 cols/WG), 0B LDS, fused optional bias.
+// Grid: (cdiv(N, 2), M, 1).
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A2 { uvec2 a2[]; };
+layout(std430, binding = 1) readonly buffer W16 { uint16_t w16[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int has_bias;
+} pc;
+
+uint ld32_u16(uint idx) {
+    return uint(w16[idx]) | (uint(w16[idx + 1u]) << 16);
+}
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int wy = int(gl_LocalInvocationID.y);
+    const int col = int(gl_WorkGroupID.x) * 2 + wy;
+    const int row = int(gl_WorkGroupID.y);
+    if (col >= pc.N || row >= pc.M) return;
+
+    const int nb = pc.K >> 8;
+    const int sb_lane = lane >> 3;
+    const int l4 = lane & 7;
+    const int is = l4 >> 2;
+    const int sc_shift0 = is * 8;
+    const int sc_shift1 = 16 + is * 8;
+    const int a_row4 = (row * pc.K) >> 2;
+    const uint w_row = uint(col) * uint(nb) * 105u;
+    const f16vec2 k1056 = f16vec2(float16_t(-1056.0));
+
+    float acc = 0.0;
+    for (int b = sb_lane; b < nb; b += 4) {
+        const uint wb = w_row + uint(b) * 105u;
+        const float d = unpackHalf2x16(uint(w16[wb + 104u])).x;
+        float sb_acc = 0.0;
+        for (int h = 0; h < 2; ++h) {
+            const uint ql0 = ld32_u16(wb + uint(h * 32 + l4 * 2));
+            const uint ql1 = ld32_u16(wb + uint(h * 32 + 16 + l4 * 2));
+            const uint qhv = ld32_u16(wb + uint(64 + h * 16 + l4 * 2));
+            const uint sc01 = ld32_u16(wb + uint(96 + h * 4));
+            const uint sc23 = ld32_u16(wb + uint(98 + h * 4));
+            const float sc0 = float(bitfieldExtract(int(sc01), sc_shift0, 8));
+            const float sc2 = float(bitfieldExtract(int(sc01), sc_shift1, 8));
+            const float sc4 = float(bitfieldExtract(int(sc23), sc_shift0, 8));
+            const float sc6 = float(bitfieldExtract(int(sc23), sc_shift1, 8));
+
+            const int k4 = a_row4 + (b << 6) + h * 32 + l4;
+            const uvec2 a0 = a2[k4 + 0];
+            const uvec2 a1 = a2[k4 + 8];
+            const uvec2 a2v = a2[k4 + 16];
+            const uvec2 a3 = a2[k4 + 24];
+
+            const uint u1 = (ql0 & 0x0F0F0F0Fu) | ((qhv & 0x03030303u) << 4);
+            const uint u2 = (ql1 & 0x0F0F0F0Fu) | ((qhv << 2) & 0x30303030u);
+            const uint u3 = ((ql0 >> 4) & 0x0F0F0F0Fu) | (qhv & 0x30303030u);
+            const uint u4 = ((ql1 >> 4) & 0x0F0F0F0Fu) | ((qhv >> 2) & 0x30303030u);
+
+            const f16vec2 p0 = fma(unpackFloat2x16(a0.x), unpackFloat2x16((u1 & 0x003F003Fu) | 0x64006400u) + k1056,
+                                   unpackFloat2x16(a0.y) * (unpackFloat2x16(((u1 >> 8) & 0x003F003Fu) | 0x64006400u) + k1056));
+            const f16vec2 p1 = fma(unpackFloat2x16(a1.x), unpackFloat2x16((u2 & 0x003F003Fu) | 0x64006400u) + k1056,
+                                   unpackFloat2x16(a1.y) * (unpackFloat2x16(((u2 >> 8) & 0x003F003Fu) | 0x64006400u) + k1056));
+            const f16vec2 p2 = fma(unpackFloat2x16(a2v.x), unpackFloat2x16((u3 & 0x003F003Fu) | 0x64006400u) + k1056,
+                                   unpackFloat2x16(a2v.y) * (unpackFloat2x16(((u3 >> 8) & 0x003F003Fu) | 0x64006400u) + k1056));
+            const f16vec2 p3 = fma(unpackFloat2x16(a3.x), unpackFloat2x16((u4 & 0x003F003Fu) | 0x64006400u) + k1056,
+                                   unpackFloat2x16(a3.y) * (unpackFloat2x16(((u4 >> 8) & 0x003F003Fu) | 0x64006400u) + k1056));
+
+            sb_acc += sc0 * (float(p0.x) + float(p0.y))
+                    + sc2 * (float(p1.x) + float(p1.y))
+                    + sc4 * (float(p2.x) + float(p2.y))
+                    + sc6 * (float(p3.x) + float(p3.y));
+        }
+        acc = fma(d, sb_acc, acc);
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);
+    if (lane == 0) {
+        if (pc.has_bias != 0) acc += bias[col];
+        c[row * pc.N + col] = acc;
+    }
+}

@@ -1,0 +1,105 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// Fused Qwen3.5 decode attention prep (replaces qgate_split + qk_norm_inplace + 2x rope_pos + kv_cache_write):
+// Grid: (H + kv_heads, 1, 1), local_size = (32, 1, 1) -> 1 wave32 per head.
+// Supports D <= 256, D % 4 == 0, rot <= D, T = 1.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QG { vec4 qg[]; };
+layout(std430, binding = 1) writeonly buffer Gate { vec4 gate[]; };
+layout(std430, binding = 2) writeonly buffer Q4 { vec4 q4[]; };
+layout(std430, binding = 3) readonly buffer K4 { vec4 k4[]; };
+layout(std430, binding = 4) readonly buffer V2 { vec2 v2[]; };
+layout(std430, binding = 5) readonly buffer QN4 { vec4 qn4[]; };
+layout(std430, binding = 6) readonly buffer KN4 { vec4 kn4[]; };
+layout(std430, binding = 7) writeonly buffer KC { uint kc[]; };
+layout(std430, binding = 8) writeonly buffer VC { uint vc[]; };
+
+layout(push_constant) uniform Push {
+    int H;
+    int kv_heads;
+    int D;
+    int rot;
+    int pos0;
+    float theta;
+    float eps;
+} pc;
+
+shared float sv[256];
+
+void main() {
+    const int head = int(gl_WorkGroupID.x);
+    const int lane = int(gl_LocalInvocationID.x);
+    if (head >= pc.H + pc.kv_heads) return;
+
+    const int d4 = pc.D >> 2;
+    const bool is_q = (head < pc.H);
+    const int h = is_q ? head : (head - pc.H);
+
+    // 1. Read head vector (+ write gate for Q heads) and compute sum of squares.
+    float s = 0.0;
+    vec4 vals[2];
+    int n_iter = 0;
+    for (int j4 = lane; j4 < d4; j4 += 32) {
+        vec4 v;
+        if (is_q) {
+            const int src = h * 2 * d4 + j4;
+            v = qg[src];
+            gate[h * d4 + j4] = qg[src + d4];
+        } else {
+            v = k4[h * d4 + j4];
+        }
+        vals[n_iter++] = v;
+        s += dot(v, v);
+    }
+
+    const float r = inversesqrt(subgroupAdd(s) / float(pc.D) + pc.eps);
+
+    // 2. Apply RMSNorm weight and stage into LDS for partial-rotary RoPE.
+    n_iter = 0;
+    for (int j4 = lane; j4 < d4; j4 += 32) {
+        const vec4 g = is_q ? qn4[j4] : kn4[j4];
+        const vec4 nv = vals[n_iter++] * (r * g);
+        const int base = j4 << 2;
+        sv[base + 0] = nv.x;
+        sv[base + 1] = nv.y;
+        sv[base + 2] = nv.z;
+        sv[base + 3] = nv.w;
+    }
+    memoryBarrierShared();
+    subgroupBarrier();
+
+    // 3. Apply in-place NeoX (mode == 0) RoPE on [0, rot).
+    const int half_rot = pc.rot >> 1;
+    const float pos = float(pc.pos0);
+    for (int i = lane; i < half_rot; i += 32) {
+        const float inv_freq = 1.0 / pow(pc.theta, float(2 * i) / float(pc.rot));
+        const float angle = pos * inv_freq;
+        const float cs = cos(angle);
+        const float sn = sin(angle);
+        const float x1 = sv[i];
+        const float x2 = sv[i + half_rot];
+        sv[i] = x1 * cs - x2 * sn;
+        sv[i + half_rot] = x2 * cs + x1 * sn;
+    }
+    memoryBarrierShared();
+    subgroupBarrier();
+
+    // 4. Write out Q or pack K/V into fp16 KV cache.
+    if (is_q) {
+        for (int j4 = lane; j4 < d4; j4 += 32) {
+            const int base = j4 << 2;
+            q4[h * d4 + j4] = vec4(sv[base], sv[base + 1], sv[base + 2], sv[base + 3]);
+        }
+    } else {
+        const int half_d = pc.D >> 1;
+        const int k_base2 = h * half_d;
+        const int dst_base = (pc.pos0 * pc.kv_heads + h) * half_d;
+        for (int j2 = lane; j2 < half_d; j2 += 32) {
+            kc[dst_base + j2] = packHalf2x16(vec2(sv[j2 * 2], sv[j2 * 2 + 1]));
+            vc[dst_base + j2] = packHalf2x16(v2[k_base2 + j2]);
+        }
+    }
+}

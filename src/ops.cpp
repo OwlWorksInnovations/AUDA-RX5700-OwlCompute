@@ -276,9 +276,59 @@ Tensor matmul_f16_kernel(const Tensor& a16, const Tensor& b16, std::int64_t M, s
                    (kind == "fp16p" && batch * ((M + 127) / 128) * ((N + 63) / 64) >= 24);
   const char* shader = big ? "matmul_f16p128" : (kind == "fp16p" ? "matmul_f16p" : "matmul_f16");
   const std::uint32_t tile = big ? 128u : 64u;
+  const std::int64_t tiles128 = ((M + 127) / 128) * (N / 64);
+  // For aligned large/medium GEMMs, use our 9.7-10.2 TFLOP/s gemm_ql0{t,n} kernel
+  // with occupancy-driven Split-K before falling back to small_tiles / matmul_f16p128.
+  if (kind != "fp16" && batch == 1 && !trans_a && N >= 64 && (N % 64) == 0 && (K % 32) == 0 &&
+      (big || (M >= 64 && tiles128 >= 16))) {
+    struct GemmQlPush {
+      int M, N, K, transA, transB;
+      float alpha;
+      int ksplit, strideB, strideC, has_bias, R;
+      float lscale;
+      int ls_n, ls_r, ldx, lmode, seg1, seg2, has_res, store_gu;
+      float oscale;
+    } qpc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), 0, trans_b ? 1 : 0,
+          alpha, 0, 0, 0, 0, 0, 0.0f, 1, 1, 0, 0, 0, 0, 0, 0, 1.0f};
+    std::int64_t splits = 1;
+    if (!requires_grad && tiles128 > 0) {
+      if (tiles128 < 72 && K >= 1024) {
+        const std::int64_t target_wg = (K >= 8192 && tiles128 >= 48) ? 288 :
+                                       ((K >= 4096 && tiles128 >= 48) ? 192 :
+                                       (K >= 4096 ? 144 : 96));
+        const std::int64_t max_sp = std::min<std::int64_t>(16, std::max<std::int64_t>(1, K / 256));
+        splits = std::clamp<std::int64_t>((target_wg + tiles128 - 1) / tiles128, 1, max_sp);
+      } else if (tiles128 >= 72 && tiles128 <= 256 && K >= 4096 && M <= 192) {
+        splits = 2;
+      }
+    }
+    if (splits > 1 && splits <= (K / 32)) {
+      qpc.ksplit = static_cast<int>(splits);
+      qpc.strideC = static_cast<int>(M * N);
+      Tensor partial = make_tensor(a16.context_ptr(), {splits, M * N}, DType::Float32, false);
+      const Buffer* ab = a16.buffer().get();
+      const Buffer* bb = b16.buffer().get();
+      const Buffer* pb = partial.buffer().get();
+      partial.context().dispatch(trans_b ? "gemm_ql0t" : "gemm_ql0n",
+                                 {ab, bb, pb, pb, pb, pb, pb, pb, pb}, &qpc, sizeof(qpc),
+                                 static_cast<std::uint32_t>(N / 64),
+                                 ceildiv(static_cast<std::uint32_t>(M), 128u),
+                                 static_cast<std::uint32_t>(splits), 1u << 2);
+      return reshape(sum_rows(partial), {M, N});
+    }
+    Tensor out = make_tensor(a16.context_ptr(), shape, DType::Float32, requires_grad);
+    const Buffer* ab = a16.buffer().get();
+    const Buffer* bb = b16.buffer().get();
+    const Buffer* ob = out.buffer().get();
+    out.context().dispatch(trans_b ? "gemm_ql0t" : "gemm_ql0n",
+                           {ab, bb, ob, ob, ob, ob, ob, ob, ob}, &qpc, sizeof(qpc),
+                           static_cast<std::uint32_t>(N / 64),
+                           ceildiv(static_cast<std::uint32_t>(M), 128u), 1u, 1u << 2);
+    return out;
+  }
   // Small-M/small-N aligned shapes: use 32x64 packed kernel (with Split-K when tiles < 36)
   // instead of falling back to the slow 64x64 matmul_f16p or wasting 128-row tiles.
-  const bool small_tiles = !big && kind == "fp16p";
+  const bool small_tiles = (kind == "fp16p") && !big && !(M >= 64 && tiles128 >= 16);
   const bool use32 = (kind != "fp16") && batch == 1 && !trans_a && (N % 64) == 0 && (K % 32) == 0 &&
                      ((big && M > 128 && (M % 128) != 0 && (M % 128) <= 48) || small_tiles);
   if (use32) {
@@ -1840,9 +1890,9 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
     Tensor y = matmul(a, w, false, true);
     return bias ? bias_add(y, *bias) : y;
   }
-  // Fast prefill path (M >= 16): dequantize quantized weights once into a pooled FP16
+  // Fast prefill path (M >= 16, N >= 64): dequantize quantized weights once into a pooled FP16
   // buffer and run our ~9-10 TFLOP/s packed-FP16 GEMM (instead of re-reading weights M times).
-  if (M >= 16 && (ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14)) {
+  if (M >= 16 && N >= 64 && (ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14)) {
     const char* dq_shader = nullptr;
     std::uint32_t gx = 0;
     if (ggml_type == 8) {
@@ -2081,7 +2131,8 @@ Tensor deltanet_(const Tensor& qkv, const Tensor& alpha, const Tensor& beta, con
   Tensor out = make_tensor(qkv.context_ptr(), {T, static_cast<std::int64_t>(nv) * 128},
                            DType::Float32, false);
   struct Push { int T, nk, nv, Hd; } pc{static_cast<int>(T), nk, nv, 0};
-  out.context().dispatch("deltanet",
+  const char* sh = (state.dtype() == DType::Float16) ? "deltanet_f16" : "deltanet";
+  out.context().dispatch(sh,
                          {qkv.buffer().get(), alpha.buffer().get(), beta.buffer().get(),
                           a_param.buffer().get(), dt_bias.buffer().get(), state.buffer().get(),
                           out.buffer().get()},
@@ -2095,8 +2146,9 @@ void gated_rmsnorm_(const Tensor& x, const Tensor& z, const Tensor& w, float eps
   expect_2d(x, "gated_rmsnorm_");
   const std::int64_t T = x.shape()[0], HD = x.shape()[1];
   if (w.numel() != 128 || HD % 128) fail("gated_rmsnorm_: head dim must be 128");
-  struct Push { int T, H; float eps; } pc{static_cast<int>(T), static_cast<int>(HD / 128), eps};
-  x.context().dispatch("gated_rmsnorm", {x.buffer().get(), z.buffer().get(), w.buffer().get()},
+  struct Push { int T, H; float eps; int write_f16; } pc{static_cast<int>(T), static_cast<int>(HD / 128), eps, 0};
+  x.context().dispatch("gated_rmsnorm",
+                       {x.buffer().get(), z.buffer().get(), w.buffer().get(), x.buffer().get()},
                        &pc, sizeof(pc), static_cast<std::uint32_t>(HD / 128),
                        static_cast<std::uint32_t>(T), 1u, 1u << 0);
 }

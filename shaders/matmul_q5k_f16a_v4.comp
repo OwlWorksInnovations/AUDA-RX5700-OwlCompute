@@ -1,0 +1,96 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+
+// 16-byte uvec4 Q5_K matvec reading pre-swizzled FP16 activations (8 lanes/SB -> 4 SBs in parallel):
+// K % 1024 == 0 guaranteed. Halves loop iterations and VMEM loads vs 8-byte uvec2 loads.
+// Grid: (cdiv(N, 4), M, 1), local_size = (32, 4, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A4 { uvec4 a4[]; };
+layout(std430, binding = 1) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int has_bias;
+} pc;
+
+f16vec2 q5pair(uint q, uint h) {
+    return unpackFloat2x16((q & 0x000F000Fu) | ((h & 0x00010001u) << 4) | 0x64006400u) +
+           f16vec2(float16_t(-1024.0));
+}
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int col = int(gl_WorkGroupID.x) * 4 + int(gl_LocalInvocationID.y);
+    const int row = int(gl_WorkGroupID.y);
+    if (col >= pc.N || row >= pc.M) return;
+
+    const int nb = pc.K >> 8;
+    const int sb_lane = lane >> 3;  // 0..3 (4 SBs in parallel)
+    const int l8 = lane & 7;        // 0..7
+    const int ch = l8 >> 1;         // 0..3
+    const int q_idx = l8 & 1;       // 0..1 (16 bytes of qh and qs)
+    const int a_row8 = (row * pc.K) >> 3;
+    const int w_row = col * nb * 11;
+    const uint sh16 = uint((ch & 1) * 16);
+    const uint hsh = uint(2 * ch);
+
+    float acc = 0.0;
+    for (int b = sb_lane; b < nb; b += 4) {
+        const int wb4 = w_row + b * 11;
+        const uvec4 hdr = w4[wb4];
+        const uvec4 qh4 = w4[wb4 + 1 + q_idx] >> hsh;
+        const uvec4 q4  = w4[wb4 + 3 + ch * 2 + q_idx];
+
+        const vec2 dm = unpackHalf2x16(hdr.x);
+        const uint y16 = (hdr.y >> sh16) & 0xFFFFu;
+        const uint z16 = (hdr.z >> sh16) & 0xFFFFu;
+        const uint w16 = (hdr.w >> sh16) & 0xFFFFu;
+        const bool lo_ch = (ch < 2);
+        const uint sc0 = lo_ch ? (y16 & 63u) : ((w16 & 15u) | ((y16 >> 2) & 48u));
+        const uint sc1 = lo_ch ? ((y16 >> 8) & 63u) : (((w16 >> 8) & 15u) | ((y16 >> 10) & 48u));
+        const uint m0  = lo_ch ? (z16 & 63u) : (((w16 >> 4) & 15u) | ((z16 >> 2) & 48u));
+        const uint m1  = lo_ch ? ((z16 >> 8) & 63u) : ((w16 >> 12) | ((z16 >> 10) & 48u));
+
+        const int k8 = a_row8 + (b << 5) + ch * 8 + q_idx * 2;
+        const uvec4 rla = a4[k8 + 0], rlb = a4[k8 + 1];
+        const uvec4 rha = a4[k8 + 4], rhb = a4[k8 + 5];
+        const uvec2 rl[4] = uvec2[4](rla.xy, rla.zw, rlb.xy, rlb.zw);
+        const uvec2 rh[4] = uvec2[4](rha.xy, rha.zw, rhb.xy, rhb.zw);
+        f16vec2 dlo = f16vec2(float16_t(0.0));
+        f16vec2 dhi = f16vec2(float16_t(0.0));
+        f16vec2 slo = f16vec2(float16_t(0.0));
+        f16vec2 shi = f16vec2(float16_t(0.0));
+
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            const uvec2 rlv = rl[i];
+            const uvec2 rhv = rh[i];
+            const f16vec2 le = unpackFloat2x16(rlv.x), lo = unpackFloat2x16(rlv.y);
+            const f16vec2 he = unpackFloat2x16(rhv.x), ho = unpackFloat2x16(rhv.y);
+            slo += le + lo;
+            shi += he + ho;
+            const uint u = q4[i], h = qh4[i];
+            dlo = fma(le, q5pair(u, h), dlo);
+            dlo = fma(lo, q5pair(u >> 8, h >> 8), dlo);
+            dhi = fma(he, q5pair(u >> 4, h >> 1), dhi);
+            dhi = fma(ho, q5pair(u >> 12, h >> 9), dhi);
+        }
+
+        acc += fma(dm.x * float(sc0), float(dlo.x) + float(dlo.y),
+               fma(-dm.y * float(m0), float(slo.x) + float(slo.y),
+               fma(dm.x * float(sc1), float(dhi.x) + float(dhi.y),
+                   -dm.y * float(m1) * (float(shi.x) + float(shi.y)))));
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);
+    if (lane == 0) {
+        if (pc.has_bias != 0) acc += bias[col];
+        c[row * pc.N + col] = acc;
+    }
+}

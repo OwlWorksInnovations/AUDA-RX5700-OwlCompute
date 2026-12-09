@@ -59,7 +59,7 @@ class _DeltaLayer:
 
     def reset(self, ctx: owl.Context) -> None:
         self.conv_state = ctx.zeros((3, self.conv_ch))
-        self.ssm_state = ctx.zeros((self.nv, 128, 128))
+        self.ssm_state = ctx.zeros((self.nv, 128, 128), dtype=np.float16)
 
 
 class _AttnLayer:

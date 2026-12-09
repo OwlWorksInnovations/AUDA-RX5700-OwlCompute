@@ -904,15 +904,28 @@ void dispatch_gguf_mv(owl::Context& ctx, const owl::Tensor& a, const owl::Tensor
     if (a_f16 && a_f16->valid()) {
       sh = ((K % 1024) == 0) ? "matmul_q4k_f16a_v4" : "matmul_q4k_f16a";
       abuf = a_f16->buffer().get();
+      cols_per_wg = 4;
+    } else if (N <= 2048 && K >= 4096) {
+      sh = "matmul_q4k_v4";
+      cols_per_wg = 2;
+    } else {
+      cols_per_wg = 4;
     }
-    cols_per_wg = 4;
   } else if (gtype == 14) {
-    sh = (N >= 4096) ? "matmul_q6k_wide" : "matmul_q6k";
-    cols_per_wg = 4;
+    if (N >= 2048 && a_f16 && a_f16->valid()) {
+      sh = "matmul_q6k_wide_f16a";
+      abuf = a_f16->buffer().get();
+      cols_per_wg = 2;
+    } else {
+      sh = (N >= 2048) ? "matmul_q6k_wide" : "matmul_q6k";
+      cols_per_wg = 4;
+    }
   } else if (gtype == 13) {
     if (a_f16 && a_f16->valid()) {
-      sh = "matmul_q5k_f16a";
+      sh = ((K % 1024) == 0) ? "matmul_q5k_f16a_v4" : "matmul_q5k_f16a";
       abuf = a_f16->buffer().get();
+    } else {
+      sh = "matmul_q5k";
     }
     cols_per_wg = 4;
   }
@@ -1153,7 +1166,8 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
 
   // 4. LM Head + 2-stage GPU argmax
   owl::Tensor no_bias;
-  dispatch_gguf_mv(ctx, r->xn, r->lm_head_w, r->logits, no_bias, r->vocab, H, r->lm_head_type);
+  dispatch_gguf_mv(ctx, r->xn, r->lm_head_w, r->logits, no_bias, r->vocab, H, r->lm_head_type,
+                   &r->xn_f16);
 
   struct ArgPush { int n, stage, out_slot; };
   ArgPush a0{r->vocab, 0, -1};
@@ -1291,7 +1305,7 @@ struct OwlQwen35Runner {
   };
   std::vector<Layer> layers;
 
-  owl::Tensor h, xn, xn_f16, qkv, conv, z, al, be, o, qg, q, gate, k, v, att, mix;
+  owl::Tensor h, xn, xn_f16, qkv, conv, z, al, be, o, o_f16, qg, q, gate, k, v, att, att_f16, mix;
   owl::Tensor gbuf, ubuf, f, down_out, logits, pval, att_po, att_ml;
   std::shared_ptr<owl::Buffer> pidx_host, out_ids_host;
   static constexpr int kAttnSplits = 16;
@@ -1336,7 +1350,7 @@ void q35_ffn(OwlQwen35Runner* r, const OwlQwen35Runner::Layer& L, int& down_res)
                  &sp, sizeof(sp), static_cast<std::uint32_t>((F + 255) / 256), 1u, 1u, 1u << 2);
   }
   down_res = 1;
-  if (H <= 2048 && F >= 4096 && L.tdown == 14) {
+  if (H <= 1536 && F >= 4096 && L.tdown == 14) {
     const int SK = 2;
     struct SkPush { int N, K, split_k; } skp{H, F, SK};
     ctx.dispatch("matmul_q6k_sk",
@@ -1374,40 +1388,58 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
                    &cp, sizeof(cp), static_cast<std::uint32_t>((conv_ch + 255) / 256), 1u, 1u,
                    (1u << 2) | (1u << 3));
       struct DnPush { int T, nk, nv, Hd; } dp{1, r->nk, r->nv, H};
-      ctx.dispatch(fab ? "deltanet_fab" : "deltanet",
+      const bool f16s = (L.ssm_state.dtype() == owl::DType::Float16);
+      const char* dn_sh = fab ? (f16s ? "deltanet_fab_f16" : "deltanet_fab")
+                              : (f16s ? "deltanet_f16" : "deltanet");
+      ctx.dispatch(dn_sh,
                    {r->conv.buffer().get(), fab ? r->xn.buffer().get() : r->al.buffer().get(),
                     fab ? L.wab.buffer().get() : r->be.buffer().get(),
                                 L.a.buffer().get(), L.dt.buffer().get(), L.ssm_state.buffer().get(),
                                 r->o.buffer().get()},
                    &dp, sizeof(dp), static_cast<std::uint32_t>(r->nv), 4u, 1u, (1u << 5) | (1u << 6));
-      struct GnPush { int T, H; float eps; } gp{1, r->nv, r->eps};
-      ctx.dispatch("gated_rmsnorm", {r->o.buffer().get(), r->z.buffer().get(), L.norm.buffer().get()},
-                   &gp, sizeof(gp), static_cast<std::uint32_t>(r->nv), 1u, 1u, 1u << 0);
-      dispatch_gguf_mv(ctx, r->o, L.wout, r->mix, no_bias, H, vd, L.tout);
+      struct GnPush { int T, H; float eps; int write_f16; } gp{1, r->nv, r->eps, 1};
+      ctx.dispatch("gated_rmsnorm",
+                   {r->o.buffer().get(), r->z.buffer().get(), L.norm.buffer().get(),
+                    r->o_f16.buffer().get()},
+                   &gp, sizeof(gp), static_cast<std::uint32_t>(r->nv), 1u, 1u,
+                   (1u << 0) | (1u << 3));
+      dispatch_gguf_mv(ctx, r->o, L.wout, r->mix, no_bias, H, vd, L.tout, &r->o_f16);
     } else {
       dispatch_gguf_mv(ctx, r->xn, L.wq, r->qg, no_bias, 2 * qd, H, L.tq, &r->xn_f16);
       dispatch_gguf_mv(ctx, r->xn, L.wk, r->k, no_bias, kvd, H, L.tk, &r->xn_f16);
       dispatch_gguf_mv(ctx, r->xn, L.wv, r->v, no_bias, kvd, H, L.tv, &r->xn_f16);
-      struct SplitPush { int n4, d4; } sp{qd / 4, D / 4};
-      ctx.dispatch("qgate_split", {r->qg.buffer().get(), r->q.buffer().get(), r->gate.buffer().get()},
-                   &sp, sizeof(sp), static_cast<std::uint32_t>((qd / 4 + 255) / 256), 1u, 1u,
-                   (1u << 1) | (1u << 2));
-      struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{1, nH, nKV, D, r->eps};
-      ctx.dispatch("qk_norm_inplace", {r->q.buffer().get(), r->k.buffer().get(), L.qn.buffer().get(),
-                                       L.kn.buffer().get()},
-                   &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV), 1u, 1u, (1u << 0) | (1u << 1));
-      struct RopePush { int T, heads, dim, pos0; float theta; int mode, rot; };
-      RopePush rq{1, nH, D, pos0, r->theta, 0, r->rot_dim};
-      ctx.dispatch("rope_pos", {r->q.buffer().get()}, &rq, sizeof(rq),
-                   static_cast<std::uint32_t>((nH * r->rot_dim / 2 + 255) / 256), 1u, 1u, 1u);
-      RopePush rk{1, nKV, D, pos0, r->theta, 0, r->rot_dim};
-      ctx.dispatch("rope_pos", {r->k.buffer().get()}, &rk, sizeof(rk),
-                   static_cast<std::uint32_t>((nKV * r->rot_dim / 2 + 255) / 256), 1u, 1u, 1u);
-      struct KvPush { int T, kv_cols, pos0; } kp{1, kvd, pos0};
-      ctx.dispatch("kv_cache_write", {r->k.buffer().get(), r->v.buffer().get(), L.kc.buffer().get(),
-                                      L.vc.buffer().get()},
-                   &kp, sizeof(kp), static_cast<std::uint32_t>((kvd + 255) / 256), 1u, 1u,
-                   (1u << 2) | (1u << 3));
+      if (D <= 256 && (D % 4) == 0 && r->rot_dim <= D && (r->rot_dim % 2) == 0) {
+        struct PrepPush { int H, kv_heads, D, rot, pos0; float theta, eps; } pp{
+            nH, nKV, D, r->rot_dim, pos0, r->theta, r->eps};
+        ctx.dispatch("q35_attn_prep",
+                     {r->qg.buffer().get(), r->gate.buffer().get(), r->q.buffer().get(),
+                      r->k.buffer().get(), r->v.buffer().get(), L.qn.buffer().get(),
+                      L.kn.buffer().get(), L.kc.buffer().get(), L.vc.buffer().get()},
+                     &pp, sizeof(pp), static_cast<std::uint32_t>(nH + nKV), 1u, 1u,
+                     (1u << 1) | (1u << 2) | (1u << 7) | (1u << 8));
+      } else {
+        struct SplitPush { int n4, d4; } sp{qd / 4, D / 4};
+        ctx.dispatch("qgate_split", {r->qg.buffer().get(), r->q.buffer().get(), r->gate.buffer().get()},
+                     &sp, sizeof(sp), static_cast<std::uint32_t>((qd / 4 + 255) / 256), 1u, 1u,
+                     (1u << 1) | (1u << 2));
+        struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{1, nH, nKV, D, r->eps};
+        ctx.dispatch("qk_norm_inplace", {r->q.buffer().get(), r->k.buffer().get(), L.qn.buffer().get(),
+                                         L.kn.buffer().get()},
+                     &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV), 1u, 1u, (1u << 0) | (1u << 1));
+        struct RopePush { int T, heads, dim, pos0; float theta; int mode, rot; };
+        RopePush rq{1, nH, D, pos0, r->theta, 0, r->rot_dim};
+        ctx.dispatch("rope_pos", {r->q.buffer().get()}, &rq, sizeof(rq),
+                     static_cast<std::uint32_t>((nH * r->rot_dim / 2 + 255) / 256), 1u, 1u, 1u);
+        RopePush rk{1, nKV, D, pos0, r->theta, 0, r->rot_dim};
+        ctx.dispatch("rope_pos", {r->k.buffer().get()}, &rk, sizeof(rk),
+                     static_cast<std::uint32_t>((nKV * r->rot_dim / 2 + 255) / 256), 1u, 1u, 1u);
+        struct KvPush { int T, kv_cols, pos0; } kp{1, kvd, pos0};
+        ctx.dispatch("kv_cache_write", {r->k.buffer().get(), r->v.buffer().get(), L.kc.buffer().get(),
+                                        L.vc.buffer().get()},
+                     &kp, sizeof(kp), static_cast<std::uint32_t>((kvd + 255) / 256), 1u, 1u,
+                     (1u << 2) | (1u << 3));
+      }
+      const owl::Tensor* att_f16_ptr = nullptr;
       if (D == 256) {
         constexpr int S = OwlQwen35Runner::kAttnSplits;
         struct SplitPush { int H, kv_heads, pos0, S; float scale; } spp{nH, nKV, pos0, S, r->scale};
@@ -1417,8 +1449,11 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
                      1u, (1u << 3) | (1u << 4));
         struct RedPush { int H, S; } rdp{nH, S};
         ctx.dispatch("attn_reduce256_gate", {r->att_po.buffer().get(), r->att_ml.buffer().get(),
-                                             r->gate.buffer().get(), r->att.buffer().get()},
-                     &rdp, sizeof(rdp), 1u, static_cast<std::uint32_t>(nH), 1u, 1u << 3);
+                                             r->gate.buffer().get(), r->att.buffer().get(),
+                                             r->att_f16.buffer().get()},
+                     &rdp, sizeof(rdp), 1u, static_cast<std::uint32_t>(nH), 1u,
+                     (1u << 3) | (1u << 4));
+        att_f16_ptr = &r->att_f16;
       } else {
         struct AttnPush { int T, H, kv_heads, D, pos0; float scale; } ap{1, nH, nKV, D, pos0, r->scale};
         ctx.dispatch("attn_kv", {r->q.buffer().get(), L.kc.buffer().get(), L.vc.buffer().get(),
@@ -1428,7 +1463,7 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
         ctx.dispatch("sigmoid_mul", {r->att.buffer().get(), r->gate.buffer().get()}, &smp,
                      sizeof(smp), static_cast<std::uint32_t>((qd / 4 + 255) / 256), 1u, 1u, 1u << 0);
       }
-      if (L.to == 12 && qd >= 4096) {
+      if (L.to == 12 && qd >= 4096 && !(att_f16_ptr && H >= 2048)) {
         constexpr int SK = 2;
         struct SkPush { int N, K, split_k; } skp{H, qd, SK};
         ctx.dispatch("matmul_q4k_sk", {r->att.buffer().get(), L.wo.buffer().get(), r->mix.buffer().get()},
@@ -1436,7 +1471,7 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
                      static_cast<std::uint32_t>(SK), 1u, 1u << 2);
         mix_res = SK;
       } else {
-        dispatch_gguf_mv(ctx, r->att, L.wo, r->mix, no_bias, H, qd, L.to);
+        dispatch_gguf_mv(ctx, r->att, L.wo, r->mix, no_bias, H, qd, L.to, att_f16_ptr);
       }
     }
     q35_add_rmsnorm(r, r->mix, L.ln2, mix_res);
@@ -1448,7 +1483,7 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
   }
 
   owl::Tensor nb;
-  dispatch_gguf_mv(ctx, r->xn, r->lm_head_w, r->logits, nb, r->vocab, H, r->lm_head_type);
+  dispatch_gguf_mv(ctx, r->xn, r->lm_head_w, r->logits, nb, r->vocab, H, r->lm_head_type, &r->xn_f16);
   struct ArgPush { int n, stage, out_slot; };
   ArgPush a0{r->vocab, 0, -1};
   ctx.dispatch("argmax", {r->logits.buffer().get(), r->pval.buffer().get(), r->pidx_host.get(),
@@ -1487,9 +1522,10 @@ OwlQwen35Runner* owl_qwen35_runner_create(OwlContext* ctx, const int* dims, cons
     const std::int64_t conv_ch = (2 * r->nk + r->nv) * 128, vd = r->nv * 128;
     r->h = mk({1, H}); r->xn = mk({1, H}); r->xn_f16 = mk({1, H}, owl::DType::Float16);
     r->qkv = mk({1, conv_ch}); r->conv = mk({1, conv_ch}); r->z = mk({1, vd});
-    r->al = mk({1, r->nv}); r->be = mk({1, r->nv}); r->o = mk({1, vd});
+    r->al = mk({1, r->nv}); r->be = mk({1, r->nv}); r->o = mk({1, vd}); r->o_f16 = mk({1, vd}, owl::DType::Float16);
     r->qg = mk({1, 2 * qd}); r->q = mk({1, qd}); r->gate = mk({1, qd});
-    r->k = mk({1, kvd}); r->v = mk({1, kvd}); r->att = mk({1, qd}); r->mix = mk({4, H});
+    r->k = mk({1, kvd}); r->v = mk({1, kvd}); r->att = mk({1, qd}); r->att_f16 = mk({1, qd}, owl::DType::Float16);
+    r->mix = mk({4, H});
     r->gbuf = mk({1, r->ffn}); r->ubuf = mk({1, r->ffn}); r->f = mk({1, r->ffn});
     r->down_out = mk({4, H}); r->logits = mk({1, r->vocab}); r->pval = mk({256});
     r->att_po = mk({OwlQwen35Runner::kAttnSplits, qd});
@@ -1532,7 +1568,9 @@ int owl_qwen35_reset_state(OwlQwen35Runner* r) {
     for (auto& L : r->layers) {
       if (L.attn) continue;
       for (const owl::Tensor* t : {&L.conv_state, &L.ssm_state}) {
-        struct { int n; } pc{static_cast<int>(t->numel())};
+        const std::int64_t n = t->numel();
+        struct { int n; } pc{static_cast<int>(
+            (t->dtype() == owl::DType::Float16) ? ((n + 1) / 2) : n)};
         r->ctx->dispatch("zero", {t->buffer().get()}, &pc, sizeof(pc),
                          static_cast<std::uint32_t>((pc.n + 255) / 256), 1u, 1u, 1u);
       }

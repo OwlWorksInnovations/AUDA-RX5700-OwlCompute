@@ -9,6 +9,7 @@ layout(std430, binding = 0) readonly buffer PartO4 { vec4 po4[]; };
 layout(std430, binding = 1) readonly buffer PartML { vec2 pml[]; };
 layout(std430, binding = 2) readonly buffer Gate4 { vec4 g4[]; };
 layout(std430, binding = 3) writeonly buffer O4 { vec4 o4[]; };
+layout(std430, binding = 4) writeonly buffer O16 { uvec2 o16[]; };
 
 layout(push_constant) uniform Push {
     int H;
@@ -33,6 +34,10 @@ void main() {
     const float inv = 1.0 / l_all;
     const int d = h * 64 + lane;
     const vec4 ga = g4[d], gb = g4[d + 32];
-    o4[d] = oa * inv / (1.0 + exp(-ga));
-    o4[d + 32] = ob * inv / (1.0 + exp(-gb));
+    const vec4 ra = oa * inv / (1.0 + exp(-ga));
+    const vec4 rb = ob * inv / (1.0 + exp(-gb));
+    o4[d] = ra;
+    o4[d + 32] = rb;
+    o16[d] = uvec2(packHalf2x16(vec2(ra.x, ra.z)), packHalf2x16(vec2(ra.y, ra.w)));
+    o16[d + 32] = uvec2(packHalf2x16(vec2(rb.x, rb.z)), packHalf2x16(vec2(rb.y, rb.w)));
 }

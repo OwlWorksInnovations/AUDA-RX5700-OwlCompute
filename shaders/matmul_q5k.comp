@@ -79,26 +79,17 @@ void main() {
         const vec2 dm = unpackHalf2x16(hdr.x);
         const uint y16 = (hdr.y >> sh16) & 0xFFFFu;
         const uint z16 = (hdr.z >> sh16) & 0xFFFFu;
-        uint sc0, sc1, m0, m1;
-        if (ch < 2) {
-            sc0 = y16 & 63u;
-            sc1 = (y16 >> 8) & 63u;
-            m0  = z16 & 63u;
-            m1  = (z16 >> 8) & 63u;
-        } else {
-            const uint w16 = (hdr.w >> sh16) & 0xFFFFu;
-            sc0 = (w16 & 15u) | ((y16 >> 2) & 48u);
-            sc1 = ((w16 >> 8) & 15u) | ((y16 >> 10) & 48u);
-            m0  = ((w16 >> 4) & 15u) | ((z16 >> 2) & 48u);
-            m1  = (w16 >> 12) | ((z16 >> 10) & 48u);
-        }
+        const uint w16 = (hdr.w >> sh16) & 0xFFFFu;
+        const bool lo_ch = (ch < 2);
+        const uint sc0 = lo_ch ? (y16 & 63u) : ((w16 & 15u) | ((y16 >> 2) & 48u));
+        const uint sc1 = lo_ch ? ((y16 >> 8) & 63u) : (((w16 >> 8) & 15u) | ((y16 >> 10) & 48u));
+        const uint m0  = lo_ch ? (z16 & 63u) : (((w16 >> 4) & 15u) | ((z16 >> 2) & 48u));
+        const uint m1  = lo_ch ? ((z16 >> 8) & 63u) : ((w16 >> 12) | ((z16 >> 10) & 48u));
 
-        f16vec2 dlo = f16vec2(float16_t(0.0));
-        f16vec2 dhi = f16vec2(float16_t(0.0));
         uint u = q2.x, h = qh2.x;
-        dlo = fma(l0e, q5pair(u, h), dlo);
+        f16vec2 dlo = l0e * q5pair(u, h);
         dlo = fma(l0o, q5pair(u >> 8, h >> 8), dlo);
-        dhi = fma(h0e, q5pair(u >> 4, h >> 1), dhi);
+        f16vec2 dhi = h0e * q5pair(u >> 4, h >> 1);
         dhi = fma(h0o, q5pair(u >> 12, h >> 9), dhi);
         u = q2.y; h = qh2.y;
         dlo = fma(l1e, q5pair(u, h), dlo);

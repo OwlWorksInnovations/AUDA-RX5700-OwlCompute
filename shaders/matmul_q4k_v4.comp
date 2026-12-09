@@ -1,0 +1,86 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+
+// 16-byte uvec4 Q4_K FP32-A matvec (8 lanes/SB -> 4 SBs in parallel, b += 4, 2 waves/WG)
+// Best for long-K narrow-N projections (N <= 2048, K >= 4096) such as ffn_down on 1.5B-2B models.
+// Grid: (cdiv(N, 2), M, 1), local_size = (32, 2, 1).
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int has_bias;
+} pc;
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int col = int(gl_WorkGroupID.x) * 2 + int(gl_LocalInvocationID.y);
+    const int row = int(gl_WorkGroupID.y);
+    if (col >= pc.N || row >= pc.M) return;
+
+    const int nb = pc.K >> 8;
+    const int sb_lane = lane >> 3;
+    const int l8 = lane & 7;
+    const int ch = l8 >> 1;
+    const int q_idx = l8 & 1;
+    const int a_row4 = (row * pc.K) >> 2;
+    const int w_row = col * nb * 9;
+    const uint sh16 = uint((ch & 1) * 16);
+    const f16vec2 k1024 = f16vec2(float16_t(-1024.0));
+
+    float acc = 0.0;
+    for (int b = sb_lane; b < nb; b += 4) {
+        const int wb4 = w_row + b * 9;
+        const uvec4 hdr = w4[wb4];
+        const uvec4 q4  = w4[wb4 + 1 + ch * 2 + q_idx];
+
+        const vec2 dm = unpackHalf2x16(hdr.x);
+        const uint y16 = (hdr.y >> sh16) & 0xFFFFu;
+        const uint z16 = (hdr.z >> sh16) & 0xFFFFu;
+        const uint w16 = (hdr.w >> sh16) & 0xFFFFu;
+        const bool lo_ch = (ch < 2);
+        const uint sc0 = lo_ch ? (y16 & 63u) : ((w16 & 15u) | ((y16 >> 2) & 48u));
+        const uint sc1 = lo_ch ? ((y16 >> 8) & 63u) : (((w16 >> 8) & 15u) | ((y16 >> 10) & 48u));
+        const uint m0  = lo_ch ? (z16 & 63u) : (((w16 >> 4) & 15u) | ((z16 >> 2) & 48u));
+        const uint m1  = lo_ch ? ((z16 >> 8) & 63u) : ((w16 >> 12) | ((z16 >> 10) & 48u));
+
+        const int k4 = a_row4 + (b << 6) + ch * 16 + q_idx * 4;
+        f16vec2 dlo = f16vec2(float16_t(0.0));
+        f16vec2 dhi = f16vec2(float16_t(0.0));
+        f16vec2 slo = f16vec2(float16_t(0.0));
+        f16vec2 shi = f16vec2(float16_t(0.0));
+
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            const vec4 rl = a4[k4 + i];
+            const vec4 rh = a4[k4 + 8 + i];
+            const f16vec2 le = f16vec2(rl.x, rl.z), lo = f16vec2(rl.y, rl.w);
+            const f16vec2 he = f16vec2(rh.x, rh.z), ho = f16vec2(rh.y, rh.w);
+            slo += le + lo;
+            shi += he + ho;
+            const uint u = q4[i];
+            dlo = fma(le, unpackFloat2x16((u & 0x000F000Fu) | 0x64006400u) + k1024, dlo);
+            dlo = fma(lo, unpackFloat2x16(((u >> 8) & 0x000F000Fu) | 0x64006400u) + k1024, dlo);
+            dhi = fma(he, unpackFloat2x16(((u >> 4) & 0x000F000Fu) | 0x64006400u) + k1024, dhi);
+            dhi = fma(ho, unpackFloat2x16(((u >> 12) & 0x000F000Fu) | 0x64006400u) + k1024, dhi);
+        }
+
+        acc += fma(dm.x * float(sc0), float(dlo.x) + float(dlo.y),
+               fma(-dm.y * float(m0), float(slo.x) + float(slo.y),
+               fma(dm.x * float(sc1), float(dhi.x) + float(dhi.y),
+                   -dm.y * float(m1) * (float(shi.x) + float(shi.y)))));
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);
+    if (lane == 0) {
+        if (pc.has_bias != 0) acc += bias[col];
+        c[row * pc.N + col] = acc;
+    }
+}

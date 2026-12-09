@@ -3,6 +3,9 @@
 #ifndef FUSED_AB
 #define FUSED_AB 0
 #endif
+#ifndef F16_STATE
+#define F16_STATE 0
+#endif
 
 // Gated delta rule recurrence (Qwen3.5 / Qwen3-Next linear attention), head dims fixed at 128.
 //   QKV  [T, 2*nk*128 + nv*128]  conv+SiLU output (q | k | v)
@@ -26,7 +29,11 @@ layout(std430, binding = 2) readonly buffer Beta { float betap[]; };
 #endif
 layout(std430, binding = 3) readonly buffer Ap { float A[]; };
 layout(std430, binding = 4) readonly buffer Dt { float dt[]; };
+#if F16_STATE
+layout(std430, binding = 5) buffer State { uvec4 st[]; };
+#else
 layout(std430, binding = 5) buffer State { vec4 st[]; };
+#endif
 layout(std430, binding = 6) writeonly buffer Out { float o[]; };
 
 layout(push_constant) uniform Push {
@@ -53,8 +60,17 @@ void main() {
     const int width = (2 * pc.nk + pc.nv) * 128;
     const int qoff = kh * 128, koff = pc.nk * 128 + kh * 128, voff = 2 * pc.nk * 128 + h * 128;
 
+#if F16_STATE
+    const int sbase = ((h * 128 + col) * 128 + part * 16) >> 3;
+    const uvec4 p0 = st[sbase], p1 = st[sbase + 1];
+    vec4 s0 = vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y));
+    vec4 s1 = vec4(unpackHalf2x16(p0.z), unpackHalf2x16(p0.w));
+    vec4 s2 = vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y));
+    vec4 s3 = vec4(unpackHalf2x16(p1.z), unpackHalf2x16(p1.w));
+#else
     const int sbase = ((h * 128 + col) * 128 + part * 16) >> 2;
     vec4 s0 = st[sbase], s1 = st[sbase + 1], s2 = st[sbase + 2], s3 = st[sbase + 3];
+#endif
     const float Ah = A[h], dth = dt[h];
 
     for (int t = 0; t < pc.T; ++t) {
@@ -110,7 +126,12 @@ void main() {
         const vec4 q3 = vec4(sq[kb + 12], sq[kb + 13], sq[kb + 14], sq[kb + 15]);
         const float out_v = subgroupClusteredAdd(dot(s0, q0) + dot(s1, q1) + dot(s2, q2) + dot(s3, q3), 8);
         if (part == 0) o[t * pc.nv * 128 + h * 128 + col] = out_v;
-        barrier();  // sq/sk/sred are overwritten next iteration
+        if (pc.T > 1) barrier();  // sq/sk/sred are overwritten next iteration
     }
+#if F16_STATE
+    st[sbase]     = uvec4(packHalf2x16(s0.xy), packHalf2x16(s0.zw), packHalf2x16(s1.xy), packHalf2x16(s1.zw));
+    st[sbase + 1] = uvec4(packHalf2x16(s2.xy), packHalf2x16(s2.zw), packHalf2x16(s3.xy), packHalf2x16(s3.zw));
+#else
     st[sbase] = s0; st[sbase + 1] = s1; st[sbase + 2] = s2; st[sbase + 3] = s3;
+#endif
 }

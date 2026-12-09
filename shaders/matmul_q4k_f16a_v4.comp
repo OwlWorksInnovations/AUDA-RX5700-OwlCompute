@@ -1,13 +1,14 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
 
 // 16-byte uvec4 Q4_K matvec (8 lanes/SB -> 4 SBs in parallel, b += 4) for K % 1024 == 0:
 // Halves loop iterations and VMEM qs load instructions vs 8-byte uvec2 loads.
 // Grid: (cdiv(N, 4), M, 1), local_size = (32, 4, 1).
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer A2 { uvec2 a2[]; };
+layout(std430, binding = 0) readonly buffer A4 { uvec4 a4[]; };
 layout(std430, binding = 1) readonly buffer W4 { uvec4 w4[]; };
 layout(std430, binding = 2) writeonly buffer C { float c[]; };
 layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
@@ -31,7 +32,7 @@ void main() {
     const int l8 = lane & 7;        // 0..7
     const int ch = l8 >> 1;         // 0..3
     const int q_idx = l8 & 1;       // 0..1 (16-byte uvec4 of qs)
-    const int a_row4 = (row * pc.K) >> 2;
+    const int a_row8 = (row * pc.K) >> 3;
     const int w_row = col * nb * 9;
     const uint sh16 = uint((ch & 1) * 16);
     const f16vec2 k1024 = f16vec2(float16_t(-1024.0));
@@ -52,17 +53,21 @@ void main() {
         const uint m0  = lo_ch ? (z16 & 63u) : (((w16 >> 4) & 15u) | ((z16 >> 2) & 48u));
         const uint m1  = lo_ch ? ((z16 >> 8) & 63u) : ((w16 >> 12) | ((z16 >> 10) & 48u));
 
-        const int k4 = a_row4 + (b << 6) + ch * 16 + q_idx * 4;
+        const int k8 = a_row8 + (b << 5) + ch * 8 + q_idx * 2;
+        const uvec4 rla = a4[k8 + 0], rlb = a4[k8 + 1];
+        const uvec4 rha = a4[k8 + 4], rhb = a4[k8 + 5];
+        const uvec2 rl[4] = uvec2[4](rla.xy, rla.zw, rlb.xy, rlb.zw);
+        const uvec2 rh[4] = uvec2[4](rha.xy, rha.zw, rhb.xy, rhb.zw);
         f16vec2 dlo = f16vec2(float16_t(0.0));
         f16vec2 dhi = f16vec2(float16_t(0.0));
         f16vec2 slo = f16vec2(float16_t(0.0));
         f16vec2 shi = f16vec2(float16_t(0.0));
 
-        for (int i = 0; i < 4; ++i) {
-            const uvec2 rl = a2[k4 + i];
-            const uvec2 rh = a2[k4 + 8 + i];
-            const f16vec2 le = unpackFloat2x16(rl.x), lo = unpackFloat2x16(rl.y);
-            const f16vec2 he = unpackFloat2x16(rh.x), ho = unpackFloat2x16(rh.y);
+        [[unroll]] for (int i = 0; i < 4; ++i) {
+            const uvec2 rlv = rl[i];
+            const uvec2 rhv = rh[i];
+            const f16vec2 le = unpackFloat2x16(rlv.x), lo = unpackFloat2x16(rlv.y);
+            const f16vec2 he = unpackFloat2x16(rhv.x), ho = unpackFloat2x16(rhv.y);
             slo += le + lo;
             shi += he + ho;
             const uint u = q4[i];

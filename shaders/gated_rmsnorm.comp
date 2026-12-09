@@ -8,11 +8,13 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(std430, binding = 0) buffer X4 { vec4 x4[]; };
 layout(std430, binding = 1) readonly buffer Z4 { vec4 z4[]; };
 layout(std430, binding = 2) readonly buffer W4 { vec4 w4[]; };
+layout(std430, binding = 3) writeonly buffer Out16 { uvec2 o16[]; };
 
 layout(push_constant) uniform Push {
     int T;
     int H;
     float eps;
+    int write_f16;
 } pc;
 
 void main() {
@@ -21,5 +23,9 @@ void main() {
     const vec4 v = x4[i];
     const float r = inversesqrt(subgroupClusteredAdd(dot(v, v), 32) / 128.0 + pc.eps);
     const vec4 z = z4[i];
-    x4[i] = v * r * w4[lane] * (z / (1.0 + exp(-z)));
+    const vec4 y = v * r * w4[lane] * (z / (1.0 + exp(-z)));
+    x4[i] = y;
+    if (pc.write_f16 != 0) {
+        o16[i] = uvec2(packHalf2x16(vec2(y.x, y.z)), packHalf2x16(vec2(y.y, y.w)));
+    }
 }
