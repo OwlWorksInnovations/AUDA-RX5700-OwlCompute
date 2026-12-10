@@ -982,6 +982,10 @@ _lib.owl_gguf_runner_set_layer.argtypes = [
     ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_int),
 ]
 _lib.owl_gguf_runner_set_layer.restype = ctypes.c_int
+_lib.owl_gguf_runner_set_lora.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float,
+]
+_lib.owl_gguf_runner_set_lora.restype = ctypes.c_int
 _lib.owl_gguf_decode_greedy.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 _lib.owl_gguf_decode_greedy.restype = ctypes.c_int
 _lib.owl_gguf_decode_greedy_batch.argtypes = [
@@ -993,6 +997,11 @@ _lib.owl_gguf_prefill.argtypes = [
     ctypes.POINTER(ctypes.c_float),
 ]
 _lib.owl_gguf_prefill.restype = ctypes.c_int
+_lib.owl_gguf_verify_batch.argtypes = [
+    ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+    ctypes.POINTER(ctypes.c_int),
+]
+_lib.owl_gguf_verify_batch.restype = ctypes.c_int
 
 
 class GGUFRunner:
@@ -1014,6 +1023,15 @@ class GGUFRunner:
         arr = (ctypes.c_void_p * 17)(*[t._ptr if t is not None else None for t in padded[:17]])
         tarr = (ctypes.c_int * 7)(*[int(x) for x in types])
         _check_rc(_lib.owl_gguf_runner_set_layer(self._ptr, idx, arr, tarr), "gguf_runner_set_layer")
+
+    def set_lora(self, layer_idx: int, slot: int, lora_a: Optional[Tensor],
+                 lora_b: Optional[Tensor], scale: float) -> None:
+        _check_rc(_lib.owl_gguf_runner_set_lora(
+            self._ptr, int(layer_idx), int(slot),
+            lora_a._ptr if lora_a is not None else None,
+            lora_b._ptr if lora_b is not None else None,
+            float(scale),
+        ), "gguf_runner_set_lora")
 
     def decode_greedy(self, token_id: int, pos0: int) -> int:
         nxt = _lib.owl_gguf_decode_greedy(self._ptr, int(token_id), int(pos0))
@@ -1037,6 +1055,22 @@ class GGUFRunner:
         ), "gguf_prefill")
         return out
 
+    def verify_batch(self, token_ids: Sequence[int], pos0: int) -> list[int]:
+        k = len(token_ids)
+        arr = (ctypes.c_int * k)(*[int(x) for x in token_ids])
+        out = (ctypes.c_int * k)()
+        _check_rc(_lib.owl_gguf_verify_batch(self._ptr, arr, k, int(pos0), out),
+                  "gguf_verify_batch")
+        return [int(out[i]) for i in range(k)]
+
+    def advance_state(self, token_ids: Sequence[int], pos0: int) -> None:
+        k = len(token_ids)
+        if k == 0:
+            return
+        arr = (ctypes.c_int * k)(*[int(x) for x in token_ids])
+        _check_rc(_lib.owl_gguf_verify_batch(self._ptr, arr, k, int(pos0), None),
+                  "gguf_advance_state")
+
     def __del__(self) -> None:
         if getattr(self, "_ptr", None):
             _lib.owl_gguf_runner_destroy(self._ptr)
@@ -1054,6 +1088,10 @@ _lib.owl_qwen35_runner_set_layer.argtypes = [ctypes.c_void_p, ctypes.c_int, ctyp
                                              ctypes.POINTER(ctypes.c_void_p),
                                              ctypes.POINTER(ctypes.c_int)]
 _lib.owl_qwen35_runner_set_layer.restype = ctypes.c_int
+_lib.owl_qwen35_runner_set_lora.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float,
+]
+_lib.owl_qwen35_runner_set_lora.restype = ctypes.c_int
 _lib.owl_qwen35_reset_state.argtypes = [ctypes.c_void_p]
 _lib.owl_qwen35_reset_state.restype = ctypes.c_int
 _lib.owl_qwen35_decode_greedy_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
@@ -1065,6 +1103,13 @@ _lib.owl_qwen35_decode_logits.restype = ctypes.c_int
 _lib.owl_qwen35_prefill.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
                                     ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
 _lib.owl_qwen35_prefill.restype = ctypes.c_int
+_lib.owl_qwen35_snapshot_state.argtypes = [ctypes.c_void_p]
+_lib.owl_qwen35_snapshot_state.restype = ctypes.c_int
+_lib.owl_qwen35_restore_state.argtypes = [ctypes.c_void_p]
+_lib.owl_qwen35_restore_state.restype = ctypes.c_int
+_lib.owl_qwen35_verify_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                         ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+_lib.owl_qwen35_verify_batch.restype = ctypes.c_int
 
 
 class Qwen35Runner:
@@ -1088,6 +1133,15 @@ class Qwen35Runner:
         tarr = (ctypes.c_int * 8)(*([int(x) for x in types] + [0] * (8 - len(types))))
         _check_rc(_lib.owl_qwen35_runner_set_layer(self._ptr, int(idx), int(bool(is_attn)), arr,
                                                    tarr), "qwen35_runner_set_layer")
+
+    def set_lora(self, layer_idx: int, slot: int, lora_a: Optional[Tensor],
+                 lora_b: Optional[Tensor], scale: float) -> None:
+        _check_rc(_lib.owl_qwen35_runner_set_lora(
+            self._ptr, int(layer_idx), int(slot),
+            lora_a._ptr if lora_a is not None else None,
+            lora_b._ptr if lora_b is not None else None,
+            float(scale),
+        ), "qwen35_runner_set_lora")
 
     def reset_state(self) -> None:
         _check_rc(_lib.owl_qwen35_reset_state(self._ptr), "qwen35_reset_state")
@@ -1113,6 +1167,28 @@ class Qwen35Runner:
                                           out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))),
                   "qwen35_prefill")
         return out
+
+    def snapshot_state(self) -> None:
+        _check_rc(_lib.owl_qwen35_snapshot_state(self._ptr), "qwen35_snapshot_state")
+
+    def restore_state(self) -> None:
+        _check_rc(_lib.owl_qwen35_restore_state(self._ptr), "qwen35_restore_state")
+
+    def verify_batch(self, token_ids: Sequence[int], pos0: int) -> list[int]:
+        k = len(token_ids)
+        arr = (ctypes.c_int * k)(*[int(x) for x in token_ids])
+        out = (ctypes.c_int * k)()
+        _check_rc(_lib.owl_qwen35_verify_batch(self._ptr, arr, k, int(pos0), out),
+                  "qwen35_verify_batch")
+        return [int(out[i]) for i in range(k)]
+
+    def advance_state(self, token_ids: Sequence[int], pos0: int) -> None:
+        k = len(token_ids)
+        if k == 0:
+            return
+        arr = (ctypes.c_int * k)(*[int(x) for x in token_ids])
+        _check_rc(_lib.owl_qwen35_verify_batch(self._ptr, arr, k, int(pos0), None),
+                  "qwen35_advance_state")
 
     def __del__(self) -> None:
         if getattr(self, "_ptr", None):

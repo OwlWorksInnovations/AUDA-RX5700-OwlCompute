@@ -1,0 +1,46 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Compute tmp[m, r] = dot(X[m, 0..K-1], A[r, 0..K-1]) for runner LoRA overlay.
+// Grid: (R, M, 1), local_size = (32, 1, 1).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 0) readonly buffer X4 { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer A4 { vec4 a4[]; };
+layout(std430, binding = 2) writeonly buffer Out { float out_tmp[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int K;
+    int R;
+} pc;
+
+void main() {
+    const int r = int(gl_WorkGroupID.x);
+    const int m = int(gl_WorkGroupID.y);
+    const int lane = int(gl_LocalInvocationID.x);
+    if (r >= pc.R || m >= pc.M) return;
+
+    float acc = 0.0;
+    if ((pc.K & 3) == 0) {
+        const int k4 = pc.K >> 2;
+        const int xoff = m * k4;
+        const int aoff = r * k4;
+        for (int i = lane; i < k4; i += 32) {
+            acc += dot(x4[xoff + i], a4[aoff + i]);
+        }
+    } else {
+        const int xoff = m * pc.K;
+        const int aoff = r * pc.K;
+        for (int i = lane; i < pc.K; i += 32) {
+            acc += x[xoff + i] * a[aoff + i];
+        }
+    }
+
+    acc = subgroupClusteredAdd(acc, 32);
+    if (lane == 0) {
+        out_tmp[m * pc.R + r] = acc;
+    }
+}

@@ -169,6 +169,9 @@ OWL_API void owl_gguf_runner_destroy(OwlGGUFRunner* r);
 // types (7): tq, tk, tv, to, tgate, tup, tdown.
 OWL_API int owl_gguf_runner_set_layer(OwlGGUFRunner* r, int idx, OwlTensor* const* tensors,
                                       const int* types);
+// slot: 0=wq, 1=wk, 2=wv, 3=wo, 4=wgate, 5=wup, 6=wdown. Passing NULL detaches.
+OWL_API int owl_gguf_runner_set_lora(OwlGGUFRunner* r, int layer_idx, int slot, OwlTensor* lora_a,
+                                     OwlTensor* lora_b, float scale);
 // Runs 1 greedy decode step for token_id at pos0; returns next token id (>=0) or -1 on error.
 OWL_API int owl_gguf_decode_greedy(OwlGGUFRunner* r, int token_id, int pos0);
 // Runs n_tokens GPU-chained greedy decode steps (zero CPU-GPU sync between tokens!).
@@ -179,6 +182,10 @@ OWL_API int owl_gguf_decode_greedy_batch(OwlGGUFRunner* r, int first_token_id, i
 // Writes last-token logits[vocab] to out_logits. Returns 0 on success, -1 on error.
 OWL_API int owl_gguf_prefill(OwlGGUFRunner* r, const int* token_ids, int T, int pos0,
                              float* out_logits);
+// Run K tokens at pos0 and return K greedy next-token IDs (argmax over logits[0..K-1]).
+// If out_argmax_ids is NULL, skips LM head / argmax and only updates KV cache state.
+OWL_API int owl_gguf_verify_batch(OwlGGUFRunner* r, const int* token_ids, int K, int pos0,
+                                  int* out_argmax_ids);
 
 // Vision / CNN ops (NCHW, batch=1, fp32).
 OWL_API OwlTensor* owl_conv2d(OwlTensor* x, OwlTensor* w, OwlTensor* bias, int stride, int pad,
@@ -196,12 +203,21 @@ OWL_API OwlQwen35Runner* owl_qwen35_runner_create(OwlContext* ctx, const int* di
 OWL_API void owl_qwen35_runner_destroy(OwlQwen35Runner* r);
 OWL_API int owl_qwen35_runner_set_layer(OwlQwen35Runner* r, int idx, int is_attn,
                                         OwlTensor* const* tensors, const int* types);
+// slot: 0=wq/wqkv, 1=wk/wz, 2=wv, 3=wo/wout, 4=wgate, 5=wup, 6=wdown. Passing NULL detaches.
+OWL_API int owl_qwen35_runner_set_lora(OwlQwen35Runner* r, int layer_idx, int slot,
+                                       OwlTensor* lora_a, OwlTensor* lora_b, float scale);
 OWL_API int owl_qwen35_reset_state(OwlQwen35Runner* r);
 OWL_API int owl_qwen35_decode_greedy_batch(OwlQwen35Runner* r, int first_token_id, int pos0,
                                            int n_tokens, int* out_ids);
 OWL_API int owl_qwen35_decode_logits(OwlQwen35Runner* r, int token_id, int pos0, float* out_logits);
 OWL_API int owl_qwen35_prefill(OwlQwen35Runner* r, const int* token_ids, int T, int pos0,
                                float* out_logits);
+// Snapshot / restore DeltaNet conv+SSM recurrent state for lossless speculative verification rollback.
+OWL_API int owl_qwen35_snapshot_state(OwlQwen35Runner* r);
+OWL_API int owl_qwen35_restore_state(OwlQwen35Runner* r);
+// Run K tokens at pos0 and return K greedy next-token IDs (or skip LM head if out_argmax_ids == NULL).
+OWL_API int owl_qwen35_verify_batch(OwlQwen35Runner* r, const int* token_ids, int K, int pos0,
+                                    int* out_argmax_ids);
 
 #ifdef __cplusplus
 }

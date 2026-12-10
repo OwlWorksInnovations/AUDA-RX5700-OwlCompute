@@ -193,15 +193,27 @@ class Qwen35GGUFModel(GGUFModel):
         self.pos += n_tokens
         return ids
 
-    def _resolve_gguf_linear(self, base: str) -> Optional[GGUFLinear]:
+    _RUNNER_SLOTS = {
+        "wq": 0, "wk": 1, "wv": 2, "wo": 3,
+        "wqkv": 0, "wz": 1, "wout": 3,
+        "wgate": 4, "wup": 5, "wdown": 6,
+    }
+
+    def _resolve_gguf_target(self, base: str):
         parts = base.split(".")
         if len(parts) < 3 or parts[0] != "blk" or int(parts[1]) >= len(self.layers):
             return None
+        idx = int(parts[1])
         table = {"attn_q": "wq", "attn_k": "wk", "attn_v": "wv", "attn_output": "wo",
                  "attn_qkv": "wqkv", "attn_gate": "wz", "ssm_out": "wout",
                  "ffn_gate": "wgate", "ffn_up": "wup", "ffn_down": "wdown"}
         attr = table.get(parts[2])
-        return getattr(self.layers[int(parts[1])], attr, None) if attr else None
+        lin = getattr(self.layers[idx], attr, None) if attr else None
+        return (idx, attr, lin) if lin is not None else None
+
+    def _resolve_gguf_linear(self, base: str) -> Optional[GGUFLinear]:
+        resolved = self._resolve_gguf_target(base)
+        return resolved[2] if resolved is not None else None
 
     def _delta(self, L: _DeltaLayer, xn: owl.Tensor) -> owl.Tensor:
         conv = owl.conv1d_silu_(L.wqkv(xn), L.conv_w, L.conv_state)

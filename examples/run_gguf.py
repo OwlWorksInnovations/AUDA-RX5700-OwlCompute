@@ -9,6 +9,7 @@ import sys
 
 import owlcompute as owl
 from owlcompute.gguf import GGUFModel
+from owlcompute.speculative import DraftModelDrafter, NgramDrafter, generate_speculative
 
 
 def _build_gpt2_byte_decoder():
@@ -115,6 +116,9 @@ def main():
     ap.add_argument("--raw", action="store_true", help="Do not apply ChatML template")
     ap.add_argument("--think", action="store_true", help="Enable Qwen3 <think> reasoning block")
     ap.add_argument("--chat", action="store_true", help="Interactive prompt loop (model stays loaded in VRAM)")
+    ap.add_argument("--speculative", action="store_true", help="Enable lossless N-gram speculative greedy decoding")
+    ap.add_argument("--draft", default=None, help="Optional smaller draft .gguf model for speculative decoding")
+    ap.add_argument("--draft-len", type=int, default=5, help="Draft lookahead length per step")
     a = ap.parse_args()
 
     ctx = owl.Context()
@@ -122,6 +126,12 @@ def main():
     if a.lora:
         n = model.load_lora(a.lora)
         print(f"[owl-gguf] applied LoRA to {n} projections from {a.lora}", flush=True)
+    drafter = None
+    if a.draft:
+        draft_model = GGUFModel(ctx, a.draft, max_seq=a.max_seq)
+        drafter = DraftModelDrafter(draft_model)
+    elif a.speculative:
+        drafter = NgramDrafter()
 
     hf_tok = None
     simple_tok = SimpleGGUFTokenizer(model)
@@ -158,12 +168,22 @@ def main():
                     sys.stdout.write(s)
                     sys.stdout.flush()
 
-        out, pre_tps, dec_tps = model.generate(
-            prompt_ids, max_new_tokens=a.max_tokens, temperature=a.temp,
-            stop_ids=stop_ids, on_token=emit,
-        )
-        print(f"\n\n[owl-gguf] prefill {len(prompt_ids)} tok ({pre_tps:.1f} tok/s), "
-              f"decode {len(out)} tok ({dec_tps:.1f} tok/s)\n", flush=True)
+        if drafter is not None and a.temp <= 0.0:
+            out, st = generate_speculative(
+                model, prompt_ids, max_new_tokens=a.max_tokens, drafter=drafter,
+                draft_len=a.draft_len, stop_ids=stop_ids, on_token=emit,
+            )
+            acc = (f", accepted {int(st['accepted'])}/{int(st['drafted'])} "
+                   f"({st['acceptance_rate']*100:.0f}%)") if st["drafted"] > 0 else ""
+            print(f"\n\n[owl-gguf] prefill {len(prompt_ids)} tok ({st['prefill_tok_s']:.1f} tok/s), "
+                  f"decode {len(out)} tok ({st['decode_tok_s']:.1f} tok/s{acc})\n", flush=True)
+        else:
+            out, pre_tps, dec_tps = model.generate(
+                prompt_ids, max_new_tokens=a.max_tokens, temperature=a.temp,
+                stop_ids=stop_ids, on_token=emit,
+            )
+            print(f"\n\n[owl-gguf] prefill {len(prompt_ids)} tok ({pre_tps:.1f} tok/s), "
+                  f"decode {len(out)} tok ({dec_tps:.1f} tok/s)\n", flush=True)
 
     if a.chat:
         print("[owl-gguf] Interactive mode (type 'exit' to quit). Model stays hot in VRAM.\n")

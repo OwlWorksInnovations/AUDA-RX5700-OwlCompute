@@ -129,6 +129,11 @@ set(OWL_SHADERS
   maxpool2d
   upsample2d
   concat2
+  lora_vec_a
+  lora_vec_b_add
+  matmul_q4k_batch
+  matmul_q5k_batch
+  matmul_q6k_batch
   cast_f32_to_f16
   cast_f16_to_f32
   sgd

@@ -411,10 +411,23 @@ class GGUFModel:
                   f"H={self.hidden}, heads={self.heads}/{self.kv_heads}, vocab={self.vocab}) "
                   f"in {time.perf_counter() - t0:.2f}s, VRAM {alloc / 2**30:.2f} GiB", flush=True)
 
+    _RUNNER_SLOTS = {
+        "wq": 0, "wk": 1, "wv": 2, "wo": 3, "wgate": 4, "wup": 5, "wdown": 6,
+    }
+
+    def _apply_lora_layer(self, idx: int, attr: str, a: np.ndarray, b: np.ndarray, sc: float) -> bool:
+        lin = getattr(self.layers[idx], attr)
+        lin.set_lora(self.ctx, a, b, sc)
+        if self._runner is not None and attr in self._RUNNER_SLOTS:
+            self._runner.set_lora(idx, self._RUNNER_SLOTS[attr], lin.lora_a, lin.lora_b, sc)
+            return True
+        return False
+
     def load_lora(self, path: str | Path, scale: Optional[float] = None) -> int:
         """Overlay a PEFT directory or GGUF LoRA adapter onto all matching linear layers."""
         p = Path(path)
         applied = 0
+        all_on_runner = self._runner is not None
         if p.is_file() and p.suffix == ".gguf":
             with GGUFFile(p) as lf:
                 alpha = float(lf.meta.get("adapter.lora.alpha", 1.0))
@@ -429,9 +442,10 @@ class GGUFModel:
                 for base, ab in pairs.items():
                     if "a" not in ab or "b" not in ab:
                         continue
-                    lin = self._resolve_gguf_linear(base)
-                    if lin is None:
+                    resolved = self._resolve_gguf_target(base)
+                    if resolved is None:
                         continue
+                    idx, attr, lin = resolved
                     a, b = ab["a"], ab["b"]
                     # GGUF stores lora_a as [R, K] and lora_b as [N, R] (or transposed)
                     if a.shape == (lin.K, b.shape[1]):
@@ -439,7 +453,8 @@ class GGUFModel:
                     if b.shape == (a.shape[0], lin.N):
                         b = b.T
                     sc = scale if scale is not None else (alpha / a.shape[0])
-                    lin.set_lora(self.ctx, a, b, sc)
+                    if not self._apply_lora_layer(idx, attr, a, b, sc):
+                        all_on_runner = False
                     applied += 1
         else:
             from safetensors.numpy import load_file
@@ -450,21 +465,25 @@ class GGUFModel:
             mapping = {
                 "self_attn.q_proj": "wq", "self_attn.k_proj": "wk",
                 "self_attn.v_proj": "wv", "self_attn.o_proj": "wo",
+                "linear_attn.in_proj_qkv": "wqkv", "linear_attn.in_proj_z": "wz",
+                "linear_attn.out_proj": "wout",
                 "mlp.gate_proj": "wgate", "mlp.up_proj": "wup", "mlp.down_proj": "wdown",
             }
             for i, layer in enumerate(self.layers):
                 for hf_name, attr in mapping.items():
+                    if not hasattr(layer, attr):
+                        continue
                     ka = f"base_model.model.model.layers.{i}.{hf_name}.lora_A.weight"
                     kb = f"base_model.model.model.layers.{i}.{hf_name}.lora_B.weight"
                     if ka in st and kb in st:
-                        getattr(layer, attr).set_lora(self.ctx, st[ka], st[kb], sc)
+                        if not self._apply_lora_layer(i, attr, st[ka], st[kb], sc):
+                            all_on_runner = False
                         applied += 1
         if applied > 0:
-            self._has_lora = True
+            self._has_lora = not all_on_runner
         return applied
 
-    def _resolve_gguf_linear(self, base: str) -> Optional[GGUFLinear]:
-        # e.g. blk.0.attn_q.weight
+    def _resolve_gguf_target(self, base: str) -> Optional[Tuple[int, str, GGUFLinear]]:
         parts = base.split(".")
         if len(parts) < 3 or parts[0] != "blk":
             return None
@@ -476,7 +495,12 @@ class GGUFModel:
             "ffn_gate": "wgate", "ffn_up": "wup", "ffn_down": "wdown",
         }
         attr = table.get(parts[2])
-        return getattr(self.layers[idx], attr) if attr else None
+        lin = getattr(self.layers[idx], attr, None) if attr else None
+        return (idx, attr, lin) if lin is not None else None
+
+    def _resolve_gguf_linear(self, base: str) -> Optional[GGUFLinear]:
+        resolved = self._resolve_gguf_target(base)
+        return resolved[2] if resolved is not None else None
 
     def reset_cache(self) -> None:
         self.pos = 0
@@ -518,6 +542,9 @@ class GGUFModel:
             q = layer.wq(xn)
             k = layer.wk(xn)
             v = layer.wv(xn)
+            if layer.q_norm is not None and layer.k_norm is not None:
+                q = owl.rms_norm(q.reshape((T * self.heads, self.head_dim)), layer.q_norm, self.eps).reshape((T, self.heads * self.head_dim))
+                k = owl.rms_norm(k.reshape((T * self.kv_heads, self.head_dim)), layer.k_norm, self.eps).reshape((T, self.kv_heads * self.head_dim))
             owl.rope_pos_(q, self.heads, self.head_dim, pos0, self.theta, self.rope_mode)
             owl.rope_pos_(k, self.kv_heads, self.head_dim, pos0, self.theta, self.rope_mode)
             owl.kv_cache_write_(k, v, layer.k_cache, layer.v_cache, pos0)

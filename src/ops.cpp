@@ -1920,6 +1920,18 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
     Tensor y = matmul_f16_kernel(a16, w16, M, N, K, false, true, 1.0f, "fp16p", false);
     return bias ? bias_add(y, *bias) : y;
   }
+  if (M >= 2 && M <= 8 && (K % 256) == 0 &&
+      (ggml_type == 12 || ggml_type == 13 || ggml_type == 14)) {
+    const char* bsh = (ggml_type == 12) ? "matmul_q4k_batch"
+                    : (ggml_type == 13) ? "matmul_q5k_batch"
+                                        : "matmul_q6k_batch";
+    const std::uint32_t cpw = (ggml_type == 14) ? 2u : 4u;
+    Tensor out = make_tensor(a.context_ptr(), {M, N}, DType::Float32, false);
+    out.context().dispatch(bsh, {a.buffer().get(), w.buffer().get(), out.buffer().get(), bbuf},
+                           &pc, sizeof(pc), ceildiv(static_cast<std::uint32_t>(N), cpw), 1u, 1u,
+                           1u << 2);
+    return out;
+  }
   const char* shader = nullptr;
   std::uint32_t cols_per_wg = 8u;
   if (ggml_type == 8) {

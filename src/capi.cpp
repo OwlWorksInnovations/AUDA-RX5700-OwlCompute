@@ -862,6 +862,13 @@ OwlTensor* owl_concat_ch(OwlTensor* a, OwlTensor* b) {
   OWL_CAPI_TRY(check_tensor(a) && check_tensor(b), owl::concat_ch(a->tensor, b->tensor));
 }
 
+struct LoraOverlay {
+  owl::Tensor a, b;
+  int r = 0;
+  float scale = 0.0f;
+  bool valid() const { return r > 0 && a.valid() && b.valid(); }
+};
+
 struct OwlGGUFRunner {
   std::shared_ptr<owl::Context> ctx;
   int n_layers = 0, hidden = 0, ffn = 0, heads = 0, kv_heads = 0, head_dim = 0, vocab = 0;
@@ -874,12 +881,13 @@ struct OwlGGUFRunner {
     owl::Tensor ln1, ln2, wq, bq, wk, bk, wv, bv, wo, bo, wgate, wup, wdown, kc, vc;
     owl::Tensor q_norm, k_norm;
     int tq = 0, tk = 0, tv = 0, to = 0, tgate = 0, tup = 0, tdown = 0;
+    LoraOverlay lora[7];
   };
   std::vector<Layer> layers;
 
   // Pre-allocated M=1 scratch buffers (reused across all layers & tokens)
   owl::Tensor h, xn, xn_f16, q, k, v, att, att_f16, att_part_o, att_part_ml;
-  owl::Tensor wo_out, gate, up, f, f_f16, down_out, logits, pval;
+  owl::Tensor wo_out, gate, up, f, f_f16, down_out, logits, pval, lora_tmp;
   std::shared_ptr<owl::Buffer> pidx_host;
   std::shared_ptr<owl::Buffer> out_ids_host;
 };
@@ -936,6 +944,41 @@ void dispatch_gguf_mv(owl::Context& ctx, const owl::Tensor& a, const owl::Tensor
                sizeof(pc), static_cast<std::uint32_t>((N + cols_per_wg - 1) / cols_per_wg),
                1u, 1u, 1u << 2);
 }
+
+void dispatch_lora_decode(owl::Context& ctx, const owl::Tensor& x, const owl::Tensor& out,
+                          const LoraOverlay& lora, const owl::Tensor& tmp, int N, int K) {
+  if (!lora.valid()) return;
+  struct APush { int M, K, R; } ap{1, K, lora.r};
+  ctx.dispatch("lora_vec_a", {x.buffer().get(), lora.a.buffer().get(), tmp.buffer().get()}, &ap,
+               sizeof(ap), static_cast<std::uint32_t>(lora.r), 1u, 1u, 1u << 2);
+  struct BPush { int M, N, R; float scale; } bp{1, N, lora.r, lora.scale};
+  ctx.dispatch("lora_vec_b_add", {tmp.buffer().get(), lora.b.buffer().get(), out.buffer().get()},
+               &bp, sizeof(bp), static_cast<std::uint32_t>((N + 255) / 256), 1u, 1u, 1u << 2);
+}
+
+owl::Tensor apply_lora_prefill(const owl::Tensor& x, const owl::Tensor& y,
+                               const LoraOverlay& lora) {
+  if (!lora.valid()) return y;
+  return owl::lora_add(y, owl::matmul(x, lora.a, false, true), lora.b, lora.scale);
+}
+
+void argmax_rows_to_host(owl::Context& ctx, const owl::Tensor& logits, int K, int vocab,
+                         const owl::Tensor& pval, const std::shared_ptr<owl::Buffer>& pidx_host,
+                         const std::shared_ptr<owl::Buffer>& out_ids_host, int* out_ids) {
+  struct ArgPush { int n, stage, out_slot; };
+  for (int t = 0; t < K; ++t) {
+    owl::Tensor row = (K > 1) ? owl::slice_rows(logits, t, 1) : logits;
+    ArgPush a0{vocab, 0, -1};
+    ctx.dispatch("argmax",
+                 {row.buffer().get(), pval.buffer().get(), pidx_host.get(), out_ids_host.get()},
+                 &a0, sizeof(a0), 256u, 1u, 1u, (1u << 1) | (1u << 2));
+    ArgPush a1{256, 1, t};
+    ctx.dispatch("argmax",
+                 {row.buffer().get(), pval.buffer().get(), pidx_host.get(), out_ids_host.get()},
+                 &a1, sizeof(a1), 1u, 1u, 1u, (1u << 1) | (1u << 2) | (1u << 3));
+  }
+  ctx.download(*out_ids_host, out_ids, static_cast<std::size_t>(K) * sizeof(int));
+}
 }  // namespace
 
 OwlGGUFRunner* owl_gguf_runner_create(OwlContext* ctx, int n_layers, int hidden, int ffn,
@@ -989,6 +1032,7 @@ OwlGGUFRunner* owl_gguf_runner_create(OwlContext* ctx, int n_layers, int hidden,
     r->down_out = mk({4, hidden});
     r->logits = mk({1, vocab});
     r->pval = mk({256});
+    r->lora_tmp = mk({1, 256});
     r->pidx_host = r->ctx->create_buffer(256 * sizeof(int), /*prefer_device_local=*/false);
     r->out_ids_host = r->ctx->create_buffer(1024 * sizeof(int), /*prefer_device_local=*/false);
     return r;
@@ -1015,6 +1059,26 @@ int owl_gguf_runner_set_layer(OwlGGUFRunner* r, int idx, OwlTensor* const* tenso
   L.q_norm = get(15); L.k_norm = get(16);
   L.tq = types[0]; L.tk = types[1]; L.tv = types[2]; L.to = types[3];
   L.tgate = types[4]; L.tup = types[5]; L.tdown = types[6];
+  return 0;
+}
+
+int owl_gguf_runner_set_lora(OwlGGUFRunner* r, int layer_idx, int slot, OwlTensor* lora_a,
+                             OwlTensor* lora_b, float scale) {
+  if (!r || layer_idx < 0 || layer_idx >= r->n_layers || slot < 0 || slot >= 7) return -1;
+  auto& ov = r->layers[static_cast<std::size_t>(layer_idx)].lora[slot];
+  if (!lora_a || !lora_b) {
+    ov = LoraOverlay{};
+    return 0;
+  }
+  if (!check_tensor(lora_a) || !check_tensor(lora_b)) return -1;
+  const int rank = static_cast<int>(lora_a->tensor.shape()[0]);
+  if (rank > r->lora_tmp.numel()) {
+    r->lora_tmp = owl::tensor_zeros(r->ctx, {1, rank}, owl::DType::Float32, false);
+  }
+  ov.a = lora_a->tensor;
+  ov.b = lora_b->tensor;
+  ov.r = rank;
+  ov.scale = scale;
   return 0;
 }
 
@@ -1072,6 +1136,9 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
       dispatch_gguf_mv(ctx, r->xn, L.wk, r->k, L.bk, kv_cols, H, L.tk, &r->xn_f16);
       dispatch_gguf_mv(ctx, r->xn, L.wv, r->v, L.bv, kv_cols, H, L.tv, &r->xn_f16);
     }
+    dispatch_lora_decode(ctx, r->xn, r->q, L.lora[0], r->lora_tmp, q_cols, H);
+    dispatch_lora_decode(ctx, r->xn, r->k, L.lora[1], r->lora_tmp, kv_cols, H);
+    dispatch_lora_decode(ctx, r->xn, r->v, L.lora[2], r->lora_tmp, kv_cols, H);
 
     if (L.q_norm.valid() && L.k_norm.valid()) {
       struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{1, nH, nKV, D, r->eps};
@@ -1116,6 +1183,7 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
     }
 
     dispatch_gguf_mv(ctx, r->att, L.wo, r->wo_out, L.bo, H, q_cols, L.to, att_f16_ptr);
+    dispatch_lora_decode(ctx, r->att, r->wo_out, L.lora[3], r->lora_tmp, H, q_cols);
 
     // Fused h += wo_out; xn = rms_norm(h, ln2)
     AddRmsPush rp2{1, H, r->eps, 1};
@@ -1125,16 +1193,21 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
                  &rp2, sizeof(rp2), 1u, 1u, 1u, (1u << 0) | (1u << 3) | (1u << 4));
 
     owl::Tensor no_bias;
-    if (L.tgate == 12 && L.tup == 12) {
+    const owl::Tensor* f_f16_ptr = nullptr;
+    if (L.tgate == 12 && L.tup == 12 && (F % 4) == 0 && !L.lora[4].valid() && !L.lora[5].valid()) {
       struct SwiPush { int M, N, K; } swp{1, F, H};
       const char* sw_sh = ((H % 1024) == 0) ? "matmul_q4k_swiglu_f16a_v4" : "matmul_q4k_swiglu_f16a";
       ctx.dispatch(sw_sh,
                    {r->xn_f16.buffer().get(), L.wgate.buffer().get(), L.wup.buffer().get(),
-                    r->f.buffer().get()},
-                   &swp, sizeof(swp), static_cast<std::uint32_t>((F + 3) / 4), 1u, 1u, 1u << 3);
+                    r->f.buffer().get(), r->f_f16.buffer().get()},
+                   &swp, sizeof(swp), static_cast<std::uint32_t>((F + 3) / 4), 1u, 1u,
+                   (1u << 3) | (1u << 4));
+      f_f16_ptr = &r->f_f16;
     } else {
       dispatch_gguf_mv(ctx, r->xn, L.wgate, r->gate, no_bias, F, H, L.tgate, &r->xn_f16);
+      dispatch_lora_decode(ctx, r->xn, r->gate, L.lora[4], r->lora_tmp, F, H);
       dispatch_gguf_mv(ctx, r->xn, L.wup, r->up, no_bias, F, H, L.tup, &r->xn_f16);
+      dispatch_lora_decode(ctx, r->xn, r->up, L.lora[5], r->lora_tmp, F, H);
       struct NPush { int n; } sp{F};
       ctx.dispatch("silu_mul",
                    {r->gate.buffer().get(), r->up.buffer().get(), r->f.buffer().get()}, &sp,
@@ -1142,7 +1215,7 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
     }
 
     int down_res = 1;
-    if (H <= 2048 && F >= 4096 && L.tdown == 14) {
+    if (H <= 1536 && F >= 4096 && L.tdown == 14 && !L.lora[6].valid()) {
       constexpr int SK = 2;
       struct SkPush { int N, K, split_k; } skp{H, F, SK};
       ctx.dispatch("matmul_q6k_sk",
@@ -1151,7 +1224,8 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
                    static_cast<std::uint32_t>(SK), 1u, 1u << 2);
       down_res = SK;
     } else {
-      dispatch_gguf_mv(ctx, r->f, L.wdown, r->down_out, no_bias, H, F, L.tdown);
+      dispatch_gguf_mv(ctx, r->f, L.wdown, r->down_out, no_bias, H, F, L.tdown, f_f16_ptr);
+      dispatch_lora_decode(ctx, r->f, r->down_out, L.lora[6], r->lora_tmp, H, F);
     }
 
     // Fused h += sum(down_out[0..down_res-1]); xn = rms_norm(h, next_ln1 or final_norm)
@@ -1218,62 +1292,96 @@ int owl_gguf_decode_greedy_batch(OwlGGUFRunner* r, int first_token_id, int pos0,
   }
 }
 
+namespace {
+owl::Tensor gguf_forward_layers(OwlGGUFRunner* r, const int* token_ids, int T, int pos0) {
+  auto& ctx = *r->ctx;
+  const int H = r->hidden, F = r->ffn, nH = r->heads, nKV = r->kv_heads, D = r->head_dim;
+  const int q_cols = nH * D, kv_cols = nKV * D;
+  if (r->emb_type != 12) {
+    throw std::runtime_error("owl_gguf_prefill currently supports Q4_K embeddings");
+  }
+  ctx.upload_inline(*r->out_ids_host, token_ids, static_cast<std::size_t>(T) * sizeof(int));
+  owl::Tensor h = owl::tensor_zeros(r->ctx, {T, H}, owl::DType::Float32, false);
+  struct EmbPush { int token_id, H, tok_slot; } ep{0, H, -2};
+  ctx.dispatch("embedding_q4k",
+               {r->emb_w.buffer().get(), h.buffer().get(), r->out_ids_host.get()}, &ep,
+               sizeof(ep), static_cast<std::uint32_t>(H / 256), static_cast<std::uint32_t>(T),
+               1u, 1u << 1);
+  for (int i = 0; i < r->n_layers; ++i) {
+    const auto& L = r->layers[static_cast<std::size_t>(i)];
+    owl::Tensor xn = owl::rms_norm(h, L.ln1, r->eps);
+    owl::Tensor q = apply_lora_prefill(
+        xn, owl::matmul_gguf(xn, L.wq, q_cols, H, L.tq, L.bq.valid() ? &L.bq : nullptr),
+        L.lora[0]);
+    owl::Tensor k = apply_lora_prefill(
+        xn, owl::matmul_gguf(xn, L.wk, kv_cols, H, L.tk, L.bk.valid() ? &L.bk : nullptr),
+        L.lora[1]);
+    owl::Tensor v = apply_lora_prefill(
+        xn, owl::matmul_gguf(xn, L.wv, kv_cols, H, L.tv, L.bv.valid() ? &L.bv : nullptr),
+        L.lora[2]);
+    if (L.q_norm.valid() && L.k_norm.valid()) {
+      struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{T, nH, nKV, D, r->eps};
+      ctx.dispatch("qk_norm_inplace",
+                   {q.buffer().get(), k.buffer().get(), L.q_norm.buffer().get(),
+                    L.k_norm.buffer().get()},
+                   &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV),
+                   static_cast<std::uint32_t>(T), 1u, (1u << 0) | (1u << 1));
+    }
+    owl::rope_pos_(q, nH, D, pos0, r->theta, r->rope_mode);
+    owl::rope_pos_(k, nKV, D, pos0, r->theta, r->rope_mode);
+    owl::kv_cache_write_(k, v, L.kc, L.vc, pos0);
+    owl::Tensor att = owl::attn_kv(q, L.kc, L.vc, nH, nKV, D, pos0, r->scale);
+    owl::Tensor wo = apply_lora_prefill(
+        att, owl::matmul_gguf(att, L.wo, H, q_cols, L.to, L.bo.valid() ? &L.bo : nullptr),
+        L.lora[3]);
+    h = owl::add(h, wo);
+    owl::Tensor xn2 = owl::rms_norm(h, L.ln2, r->eps);
+    owl::Tensor g = apply_lora_prefill(
+        xn2, owl::matmul_gguf(xn2, L.wgate, F, H, L.tgate, nullptr), L.lora[4]);
+    owl::Tensor u = apply_lora_prefill(
+        xn2, owl::matmul_gguf(xn2, L.wup, F, H, L.tup, nullptr), L.lora[5]);
+    owl::Tensor f = owl::silu_mul(g, u);
+    owl::Tensor dn = apply_lora_prefill(
+        f, owl::matmul_gguf(f, L.wdown, H, F, L.tdown, nullptr), L.lora[6]);
+    h = owl::add(h, dn);
+    if ((i % 6) == 5 && i + 1 < r->n_layers) {
+      ctx.submit();
+    }
+  }
+  return h;
+}
+}  // namespace
+
 int owl_gguf_prefill(OwlGGUFRunner* r, const int* token_ids, int T, int pos0, float* out_logits) {
   if (!r || !token_ids || T <= 0 || T > 1024 || !out_logits) return -1;
   try {
-    auto& ctx = *r->ctx;
-    const int H = r->hidden, F = r->ffn, nH = r->heads, nKV = r->kv_heads, D = r->head_dim;
-    const int q_cols = nH * D, kv_cols = nKV * D;
-    if (r->emb_type != 12) {
-      throw std::runtime_error("owl_gguf_prefill currently supports Q4_K embeddings");
-    }
-
-    // 1. Async in-stream upload of token_ids + GPU Q4_K batch embedding!
-    ctx.upload_inline(*r->out_ids_host, token_ids, static_cast<std::size_t>(T) * sizeof(int));
-    owl::Tensor h = owl::tensor_zeros(r->ctx, {T, H}, owl::DType::Float32, false);
-    struct EmbPush { int token_id, H, tok_slot; } ep{0, H, -2};
-    ctx.dispatch("embedding_q4k",
-                 {r->emb_w.buffer().get(), h.buffer().get(), r->out_ids_host.get()}, &ep,
-                 sizeof(ep), static_cast<std::uint32_t>(H / 256), static_cast<std::uint32_t>(T),
-                 1u, 1u << 1);
-
-    // 2. All transformer layers in C++ (zero Python overhead!)
-    for (int i = 0; i < r->n_layers; ++i) {
-      const auto& L = r->layers[static_cast<std::size_t>(i)];
-      owl::Tensor xn = owl::rms_norm(h, L.ln1, r->eps);
-      owl::Tensor q = owl::matmul_gguf(xn, L.wq, q_cols, H, L.tq, L.bq.valid() ? &L.bq : nullptr);
-      owl::Tensor k = owl::matmul_gguf(xn, L.wk, kv_cols, H, L.tk, L.bk.valid() ? &L.bk : nullptr);
-      owl::Tensor v = owl::matmul_gguf(xn, L.wv, kv_cols, H, L.tv, L.bv.valid() ? &L.bv : nullptr);
-      if (L.q_norm.valid() && L.k_norm.valid()) {
-        struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{T, nH, nKV, D, r->eps};
-        ctx.dispatch("qk_norm_inplace",
-                     {q.buffer().get(), k.buffer().get(), L.q_norm.buffer().get(),
-                      L.k_norm.buffer().get()},
-                     &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV),
-                     static_cast<std::uint32_t>(T), 1u, (1u << 0) | (1u << 1));
-      }
-      owl::rope_pos_(q, nH, D, pos0, r->theta, r->rope_mode);
-      owl::rope_pos_(k, nKV, D, pos0, r->theta, r->rope_mode);
-      owl::kv_cache_write_(k, v, L.kc, L.vc, pos0);
-      owl::Tensor att = owl::attn_kv(q, L.kc, L.vc, nH, nKV, D, pos0, r->scale);
-      owl::Tensor wo = owl::matmul_gguf(att, L.wo, H, q_cols, L.to, L.bo.valid() ? &L.bo : nullptr);
-      h = owl::add(h, wo);
-      owl::Tensor xn2 = owl::rms_norm(h, L.ln2, r->eps);
-      owl::Tensor g = owl::matmul_gguf(xn2, L.wgate, F, H, L.tgate, nullptr);
-      owl::Tensor u = owl::matmul_gguf(xn2, L.wup, F, H, L.tup, nullptr);
-      owl::Tensor f = owl::silu_mul(g, u);
-      owl::Tensor dn = owl::matmul_gguf(f, L.wdown, H, F, L.tdown, nullptr);
-      h = owl::add(h, dn);
-      if ((i % 6) == 5 && i + 1 < r->n_layers) {
-        ctx.submit();
-      }
-    }
-
-    // 3. Final row RMSNorm + LM Head
+    owl::Tensor h = gguf_forward_layers(r, token_ids, T, pos0);
     owl::Tensor h_last = (T > 1) ? owl::slice_rows(h, T - 1, 1) : h;
     h_last = owl::rms_norm(h_last, r->final_norm, r->eps);
-    owl::Tensor logits = owl::matmul_gguf(h_last, r->lm_head_w, r->vocab, H, r->lm_head_type, nullptr);
+    owl::Tensor logits =
+        owl::matmul_gguf(h_last, r->lm_head_w, r->vocab, r->hidden, r->lm_head_type, nullptr);
     logits.download(out_logits, static_cast<std::size_t>(r->vocab) * sizeof(float));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_gguf_verify_batch(OwlGGUFRunner* r, const int* token_ids, int K, int pos0,
+                          int* out_argmax_ids) {
+  if (!r || !token_ids || K <= 0 || K > 1024) return -1;
+  try {
+    owl::Tensor h = gguf_forward_layers(r, token_ids, K, pos0);
+    if (!out_argmax_ids) {
+      r->ctx->submit();
+      return 0;
+    }
+    h = owl::rms_norm(h, r->final_norm, r->eps);
+    owl::Tensor logits =
+        owl::matmul_gguf(h, r->lm_head_w, r->vocab, r->hidden, r->lm_head_type, nullptr);
+    argmax_rows_to_host(*r->ctx, logits, K, r->vocab, r->pval, r->pidx_host, r->out_ids_host,
+                        out_argmax_ids);
     return 0;
   } catch (const std::exception& e) {
     set_error(e);
@@ -1302,12 +1410,14 @@ struct OwlQwen35Runner {
     // Attention
     owl::Tensor wq, wk, wv, wo, qn, kn, kc, vc;
     int tq = 0, tk = 0, tv = 0, to = 0;
+    LoraOverlay lora[7];
   };
   std::vector<Layer> layers;
 
   owl::Tensor h, xn, xn_f16, qkv, conv, z, al, be, o, o_f16, qg, q, gate, k, v, att, att_f16, mix;
-  owl::Tensor gbuf, ubuf, f, down_out, logits, pval, att_po, att_ml;
+  owl::Tensor gbuf, ubuf, f, f_f16, down_out, logits, pval, att_po, att_ml, lora_tmp;
   std::shared_ptr<owl::Buffer> pidx_host, out_ids_host;
+  std::vector<owl::Tensor> snap_conv, snap_ssm;
   static constexpr int kAttnSplits = 16;
 };
 
@@ -1336,21 +1446,27 @@ void q35_ffn(OwlQwen35Runner* r, const OwlQwen35Runner::Layer& L, int& down_res)
   auto& ctx = *r->ctx;
   const int H = r->hidden, F = r->ffn;
   owl::Tensor no_bias;
-  if (L.tgate == 12 && L.tup == 12) {
+  const owl::Tensor* f_f16_ptr = nullptr;
+  if (L.tgate == 12 && L.tup == 12 && (F % 4) == 0 && !L.lora[4].valid() && !L.lora[5].valid()) {
     struct SwiPush { int M, N, K; } swp{1, F, H};
     const char* sw_sh = ((H % 1024) == 0) ? "matmul_q4k_swiglu_f16a_v4" : "matmul_q4k_swiglu_f16a";
-    ctx.dispatch(sw_sh, {r->xn_f16.buffer().get(), L.wgate.buffer().get(), L.wup.buffer().get(),
-                         r->f.buffer().get()},
-                 &swp, sizeof(swp), static_cast<std::uint32_t>((F + 3) / 4), 1u, 1u, 1u << 3);
+    ctx.dispatch(sw_sh,
+                 {r->xn_f16.buffer().get(), L.wgate.buffer().get(), L.wup.buffer().get(),
+                  r->f.buffer().get(), r->f_f16.buffer().get()},
+                 &swp, sizeof(swp), static_cast<std::uint32_t>((F + 3) / 4), 1u, 1u,
+                 (1u << 3) | (1u << 4));
+    f_f16_ptr = &r->f_f16;
   } else {
     dispatch_gguf_mv(ctx, r->xn, L.wgate, r->gbuf, no_bias, F, H, L.tgate, &r->xn_f16);
+    dispatch_lora_decode(ctx, r->xn, r->gbuf, L.lora[4], r->lora_tmp, F, H);
     dispatch_gguf_mv(ctx, r->xn, L.wup, r->ubuf, no_bias, F, H, L.tup, &r->xn_f16);
+    dispatch_lora_decode(ctx, r->xn, r->ubuf, L.lora[5], r->lora_tmp, F, H);
     struct NPush { int n; } sp{F};
     ctx.dispatch("silu_mul", {r->gbuf.buffer().get(), r->ubuf.buffer().get(), r->f.buffer().get()},
                  &sp, sizeof(sp), static_cast<std::uint32_t>((F + 255) / 256), 1u, 1u, 1u << 2);
   }
   down_res = 1;
-  if (H <= 1536 && F >= 4096 && L.tdown == 14) {
+  if (H <= 1536 && F >= 4096 && L.tdown == 14 && !L.lora[6].valid()) {
     const int SK = 2;
     struct SkPush { int N, K, split_k; } skp{H, F, SK};
     ctx.dispatch("matmul_q6k_sk",
@@ -1359,7 +1475,8 @@ void q35_ffn(OwlQwen35Runner* r, const OwlQwen35Runner::Layer& L, int& down_res)
                  static_cast<std::uint32_t>(SK), 1u, 1u << 2);
     down_res = SK;
   } else {
-    dispatch_gguf_mv(ctx, r->f, L.wdown, r->down_out, no_bias, H, F, L.tdown);
+    dispatch_gguf_mv(ctx, r->f, L.wdown, r->down_out, no_bias, H, F, L.tdown, f_f16_ptr);
+    dispatch_lora_decode(ctx, r->f, r->down_out, L.lora[6], r->lora_tmp, H, F);
   }
 }
 
@@ -1376,7 +1493,9 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
     int mix_res = 1;
     if (!L.attn) {
       dispatch_gguf_mv(ctx, r->xn, L.wqkv, r->qkv, no_bias, conv_ch, H, L.tqkv, &r->xn_f16);
+      dispatch_lora_decode(ctx, r->xn, r->qkv, L.lora[0], r->lora_tmp, conv_ch, H);
       dispatch_gguf_mv(ctx, r->xn, L.wz, r->z, no_bias, vd, H, L.tz, &r->xn_f16);
+      dispatch_lora_decode(ctx, r->xn, r->z, L.lora[1], r->lora_tmp, vd, H);
       const bool fab = L.wab.valid();
       if (!fab) {
         dispatch_gguf_mv(ctx, r->xn, L.walpha, r->al, no_bias, r->nv, H, L.talpha, &r->xn_f16);
@@ -1404,10 +1523,14 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
                    &gp, sizeof(gp), static_cast<std::uint32_t>(r->nv), 1u, 1u,
                    (1u << 0) | (1u << 3));
       dispatch_gguf_mv(ctx, r->o, L.wout, r->mix, no_bias, H, vd, L.tout, &r->o_f16);
+      dispatch_lora_decode(ctx, r->o, r->mix, L.lora[3], r->lora_tmp, H, vd);
     } else {
       dispatch_gguf_mv(ctx, r->xn, L.wq, r->qg, no_bias, 2 * qd, H, L.tq, &r->xn_f16);
+      dispatch_lora_decode(ctx, r->xn, r->qg, L.lora[0], r->lora_tmp, 2 * qd, H);
       dispatch_gguf_mv(ctx, r->xn, L.wk, r->k, no_bias, kvd, H, L.tk, &r->xn_f16);
+      dispatch_lora_decode(ctx, r->xn, r->k, L.lora[1], r->lora_tmp, kvd, H);
       dispatch_gguf_mv(ctx, r->xn, L.wv, r->v, no_bias, kvd, H, L.tv, &r->xn_f16);
+      dispatch_lora_decode(ctx, r->xn, r->v, L.lora[2], r->lora_tmp, kvd, H);
       if (D <= 256 && (D % 4) == 0 && r->rot_dim <= D && (r->rot_dim % 2) == 0) {
         struct PrepPush { int H, kv_heads, D, rot, pos0; float theta, eps; } pp{
             nH, nKV, D, r->rot_dim, pos0, r->theta, r->eps};
@@ -1463,7 +1586,7 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
         ctx.dispatch("sigmoid_mul", {r->att.buffer().get(), r->gate.buffer().get()}, &smp,
                      sizeof(smp), static_cast<std::uint32_t>((qd / 4 + 255) / 256), 1u, 1u, 1u << 0);
       }
-      if (L.to == 12 && qd >= 4096 && !(att_f16_ptr && H >= 2048)) {
+      if (L.to == 12 && qd >= 4096 && !(att_f16_ptr && H >= 2048) && !L.lora[3].valid()) {
         constexpr int SK = 2;
         struct SkPush { int N, K, split_k; } skp{H, qd, SK};
         ctx.dispatch("matmul_q4k_sk", {r->att.buffer().get(), L.wo.buffer().get(), r->mix.buffer().get()},
@@ -1472,6 +1595,7 @@ void q35_record_decode(OwlQwen35Runner* r, int token_id, int tok_slot, int pos0,
         mix_res = SK;
       } else {
         dispatch_gguf_mv(ctx, r->att, L.wo, r->mix, no_bias, H, qd, L.to, att_f16_ptr);
+        dispatch_lora_decode(ctx, r->att, r->mix, L.lora[3], r->lora_tmp, H, qd);
       }
     }
     q35_add_rmsnorm(r, r->mix, L.ln2, mix_res);
@@ -1527,7 +1651,9 @@ OwlQwen35Runner* owl_qwen35_runner_create(OwlContext* ctx, const int* dims, cons
     r->k = mk({1, kvd}); r->v = mk({1, kvd}); r->att = mk({1, qd}); r->att_f16 = mk({1, qd}, owl::DType::Float16);
     r->mix = mk({4, H});
     r->gbuf = mk({1, r->ffn}); r->ubuf = mk({1, r->ffn}); r->f = mk({1, r->ffn});
+    r->f_f16 = mk({1, r->ffn}, owl::DType::Float16);
     r->down_out = mk({4, H}); r->logits = mk({1, r->vocab}); r->pval = mk({256});
+    r->lora_tmp = mk({1, 256});
     r->att_po = mk({OwlQwen35Runner::kAttnSplits, qd});
     r->att_ml = mk({OwlQwen35Runner::kAttnSplits, 2 * r->heads});
     r->pidx_host = r->ctx->create_buffer(256 * sizeof(int), false);
@@ -1559,6 +1685,26 @@ int owl_qwen35_runner_set_layer(OwlQwen35Runner* r, int idx, int is_attn, OwlTen
     L.qn = get(9); L.kn = get(10); L.kc = get(11); L.vc = get(12);
     L.tq = ty[3]; L.tk = ty[4]; L.tv = ty[5]; L.to = ty[6];
   }
+  return 0;
+}
+
+int owl_qwen35_runner_set_lora(OwlQwen35Runner* r, int layer_idx, int slot, OwlTensor* lora_a,
+                               OwlTensor* lora_b, float scale) {
+  if (!r || layer_idx < 0 || layer_idx >= r->n_layers || slot < 0 || slot >= 7) return -1;
+  auto& ov = r->layers[static_cast<std::size_t>(layer_idx)].lora[slot];
+  if (!lora_a || !lora_b) {
+    ov = LoraOverlay{};
+    return 0;
+  }
+  if (!check_tensor(lora_a) || !check_tensor(lora_b)) return -1;
+  const int rank = static_cast<int>(lora_a->tensor.shape()[0]);
+  if (rank > r->lora_tmp.numel()) {
+    r->lora_tmp = owl::tensor_zeros(r->ctx, {1, rank}, owl::DType::Float32, false);
+  }
+  ov.a = lora_a->tensor;
+  ov.b = lora_b->tensor;
+  ov.r = rank;
+  ov.scale = scale;
   return 0;
 }
 
@@ -1611,56 +1757,141 @@ int owl_qwen35_decode_logits(OwlQwen35Runner* r, int token_id, int pos0, float* 
   }
 }
 
+namespace {
+owl::Tensor q35_forward_layers(OwlQwen35Runner* r, const int* token_ids, int T, int pos0) {
+  auto& ctx = *r->ctx;
+  const int H = r->hidden, F = r->ffn, nH = r->heads, nKV = r->kv_heads, D = r->head_dim;
+  const int qd = nH * D, kvd = nKV * D, conv_ch = (2 * r->nk + r->nv) * 128, vd = r->nv * 128;
+  ctx.upload_inline(*r->out_ids_host, token_ids, static_cast<std::size_t>(T) * sizeof(int));
+  owl::Tensor h = owl::tensor_zeros(r->ctx, {T, H}, owl::DType::Float32, false);
+  q35_embed(r, h, 0, -2, T);
+  for (int i = 0; i < r->n_layers; ++i) {
+    const auto& L = r->layers[static_cast<std::size_t>(i)];
+    owl::Tensor xn = owl::rms_norm(h, L.ln1, r->eps);
+    owl::Tensor mix;
+    if (!L.attn) {
+      owl::Tensor qkv = apply_lora_prefill(
+          xn, owl::matmul_gguf(xn, L.wqkv, conv_ch, H, L.tqkv, nullptr), L.lora[0]);
+      owl::Tensor z = apply_lora_prefill(
+          xn, owl::matmul_gguf(xn, L.wz, vd, H, L.tz, nullptr), L.lora[1]);
+      owl::Tensor al = owl::matmul_gguf(xn, L.walpha, r->nv, H, L.talpha, nullptr);
+      owl::Tensor be = owl::matmul_gguf(xn, L.wbeta, r->nv, H, L.tbeta, nullptr);
+      owl::Tensor conv = owl::conv1d_silu_(qkv, L.conv_w, L.conv_state);
+      owl::Tensor o = owl::deltanet_(conv, al, be, L.a, L.dt, L.ssm_state, r->nk, r->nv);
+      owl::gated_rmsnorm_(o, z, L.norm, r->eps);
+      mix = apply_lora_prefill(
+          o, owl::matmul_gguf(o, L.wout, H, vd, L.tout, nullptr), L.lora[3]);
+    } else {
+      owl::Tensor qg = apply_lora_prefill(
+          xn, owl::matmul_gguf(xn, L.wq, 2 * qd, H, L.tq, nullptr), L.lora[0]);
+      auto qgp = owl::qgate_split(qg, nH, D);
+      owl::Tensor k = apply_lora_prefill(
+          xn, owl::matmul_gguf(xn, L.wk, kvd, H, L.tk, nullptr), L.lora[1]);
+      owl::Tensor v = apply_lora_prefill(
+          xn, owl::matmul_gguf(xn, L.wv, kvd, H, L.tv, nullptr), L.lora[2]);
+      struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{T, nH, nKV, D, r->eps};
+      ctx.dispatch("qk_norm_inplace", {qgp.first.buffer().get(), k.buffer().get(),
+                                       L.qn.buffer().get(), L.kn.buffer().get()},
+                   &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV),
+                   static_cast<std::uint32_t>(T), 1u, (1u << 0) | (1u << 1));
+      owl::rope_pos_(qgp.first, nH, D, pos0, r->theta, 0, r->rot_dim);
+      owl::rope_pos_(k, nKV, D, pos0, r->theta, 0, r->rot_dim);
+      owl::kv_cache_write_(k, v, L.kc, L.vc, pos0);
+      owl::Tensor att = owl::attn_kv(qgp.first, L.kc, L.vc, nH, nKV, D, pos0, r->scale);
+      owl::sigmoid_mul_(att, qgp.second);
+      mix = apply_lora_prefill(
+          att, owl::matmul_gguf(att, L.wo, H, qd, L.to, nullptr), L.lora[3]);
+    }
+    h = owl::add(h, mix);
+    owl::Tensor xn2 = owl::rms_norm(h, L.ln2, r->eps);
+    owl::Tensor g = apply_lora_prefill(
+        xn2, owl::matmul_gguf(xn2, L.wgate, F, H, L.tgate, nullptr), L.lora[4]);
+    owl::Tensor u = apply_lora_prefill(
+        xn2, owl::matmul_gguf(xn2, L.wup, F, H, L.tup, nullptr), L.lora[5]);
+    owl::Tensor f = owl::silu_mul(g, u);
+    owl::Tensor dn = apply_lora_prefill(
+        f, owl::matmul_gguf(f, L.wdown, H, F, L.tdown, nullptr), L.lora[6]);
+    h = owl::add(h, dn);
+    if ((i % 6) == 5 && i + 1 < r->n_layers) ctx.submit();
+  }
+  return h;
+}
+
+void copy_q35_state(OwlQwen35Runner* r, bool to_snap) {
+  std::size_t idx = 0;
+  for (const auto& L : r->layers) {
+    if (L.attn) continue;
+    for (int k = 0; k < 2; ++k) {
+      const owl::Tensor& live = (k == 0) ? L.conv_state : L.ssm_state;
+      auto& vec = (k == 0) ? r->snap_conv : r->snap_ssm;
+      if (to_snap && vec.size() <= idx) {
+        vec.push_back(owl::tensor_zeros(r->ctx, live.shape(), live.dtype(), false));
+      }
+      const owl::Tensor& dst = to_snap ? vec[idx] : live;
+      const owl::Tensor& src = to_snap ? live : vec[idx];
+      const std::int64_t n = live.numel();
+      struct { int n; } pc{static_cast<int>(
+          (live.dtype() == owl::DType::Float16) ? ((n + 1) / 2) : n)};
+      r->ctx->dispatch("copy", {src.buffer().get(), dst.buffer().get()}, &pc, sizeof(pc),
+                       static_cast<std::uint32_t>((pc.n + 255) / 256), 1u, 1u, 1u << 1);
+    }
+    ++idx;
+  }
+}
+}  // namespace
+
+int owl_qwen35_snapshot_state(OwlQwen35Runner* r) {
+  if (!r) return -1;
+  try {
+    copy_q35_state(r, true);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_qwen35_restore_state(OwlQwen35Runner* r) {
+  if (!r || r->snap_conv.empty()) return -1;
+  try {
+    copy_q35_state(r, false);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
 int owl_qwen35_prefill(OwlQwen35Runner* r, const int* token_ids, int T, int pos0, float* out_logits) {
   if (!r || !token_ids || T <= 0 || T > 1024 || !out_logits) return -1;
   try {
-    auto& ctx = *r->ctx;
-    const int H = r->hidden, F = r->ffn, nH = r->heads, nKV = r->kv_heads, D = r->head_dim;
-    const int qd = nH * D, kvd = nKV * D, conv_ch = (2 * r->nk + r->nv) * 128, vd = r->nv * 128;
-    ctx.upload_inline(*r->out_ids_host, token_ids, static_cast<std::size_t>(T) * sizeof(int));
-    owl::Tensor h = owl::tensor_zeros(r->ctx, {T, H}, owl::DType::Float32, false);
-    q35_embed(r, h, 0, -2, T);
-    for (int i = 0; i < r->n_layers; ++i) {
-      const auto& L = r->layers[static_cast<std::size_t>(i)];
-      owl::Tensor xn = owl::rms_norm(h, L.ln1, r->eps);
-      owl::Tensor mix;
-      if (!L.attn) {
-        owl::Tensor qkv = owl::matmul_gguf(xn, L.wqkv, conv_ch, H, L.tqkv, nullptr);
-        owl::Tensor z = owl::matmul_gguf(xn, L.wz, vd, H, L.tz, nullptr);
-        owl::Tensor al = owl::matmul_gguf(xn, L.walpha, r->nv, H, L.talpha, nullptr);
-        owl::Tensor be = owl::matmul_gguf(xn, L.wbeta, r->nv, H, L.tbeta, nullptr);
-        owl::Tensor conv = owl::conv1d_silu_(qkv, L.conv_w, L.conv_state);
-        owl::Tensor o = owl::deltanet_(conv, al, be, L.a, L.dt, L.ssm_state, r->nk, r->nv);
-        owl::gated_rmsnorm_(o, z, L.norm, r->eps);
-        mix = owl::matmul_gguf(o, L.wout, H, vd, L.tout, nullptr);
-      } else {
-        owl::Tensor qg = owl::matmul_gguf(xn, L.wq, 2 * qd, H, L.tq, nullptr);
-        auto qgp = owl::qgate_split(qg, nH, D);
-        owl::Tensor k = owl::matmul_gguf(xn, L.wk, kvd, H, L.tk, nullptr);
-        owl::Tensor v = owl::matmul_gguf(xn, L.wv, kvd, H, L.tv, nullptr);
-        struct QkNormPush { int T, H, kv_heads, D; float eps; } qnp{T, nH, nKV, D, r->eps};
-        ctx.dispatch("qk_norm_inplace", {qgp.first.buffer().get(), k.buffer().get(),
-                                         L.qn.buffer().get(), L.kn.buffer().get()},
-                     &qnp, sizeof(qnp), static_cast<std::uint32_t>(nH + nKV),
-                     static_cast<std::uint32_t>(T), 1u, (1u << 0) | (1u << 1));
-        owl::rope_pos_(qgp.first, nH, D, pos0, r->theta, 0, r->rot_dim);
-        owl::rope_pos_(k, nKV, D, pos0, r->theta, 0, r->rot_dim);
-        owl::kv_cache_write_(k, v, L.kc, L.vc, pos0);
-        owl::Tensor att = owl::attn_kv(qgp.first, L.kc, L.vc, nH, nKV, D, pos0, r->scale);
-        owl::sigmoid_mul_(att, qgp.second);
-        mix = owl::matmul_gguf(att, L.wo, H, qd, L.to, nullptr);
-      }
-      h = owl::add(h, mix);
-      owl::Tensor xn2 = owl::rms_norm(h, L.ln2, r->eps);
-      owl::Tensor g = owl::matmul_gguf(xn2, L.wgate, F, H, L.tgate, nullptr);
-      owl::Tensor u = owl::matmul_gguf(xn2, L.wup, F, H, L.tup, nullptr);
-      h = owl::add(h, owl::matmul_gguf(owl::silu_mul(g, u), L.wdown, H, F, L.tdown, nullptr));
-      if ((i % 6) == 5 && i + 1 < r->n_layers) ctx.submit();
-    }
+    owl::Tensor h = q35_forward_layers(r, token_ids, T, pos0);
     owl::Tensor h_last = (T > 1) ? owl::slice_rows(h, T - 1, 1) : h;
     h_last = owl::rms_norm(h_last, r->final_norm, r->eps);
-    owl::Tensor logits = owl::matmul_gguf(h_last, r->lm_head_w, r->vocab, H, r->lm_head_type, nullptr);
+    owl::Tensor logits =
+        owl::matmul_gguf(h_last, r->lm_head_w, r->vocab, r->hidden, r->lm_head_type, nullptr);
     logits.download(out_logits, static_cast<std::size_t>(r->vocab) * sizeof(float));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_qwen35_verify_batch(OwlQwen35Runner* r, const int* token_ids, int K, int pos0,
+                            int* out_argmax_ids) {
+  if (!r || !token_ids || K <= 0 || K > 1024) return -1;
+  try {
+    owl::Tensor h = q35_forward_layers(r, token_ids, K, pos0);
+    if (!out_argmax_ids) {
+      r->ctx->submit();
+      return 0;
+    }
+    h = owl::rms_norm(h, r->final_norm, r->eps);
+    owl::Tensor logits =
+        owl::matmul_gguf(h, r->lm_head_w, r->vocab, r->hidden, r->lm_head_type, nullptr);
+    argmax_rows_to_host(*r->ctx, logits, K, r->vocab, r->pval, r->pidx_host, r->out_ids_host,
+                        out_argmax_ids);
     return 0;
   } catch (const std::exception& e) {
     set_error(e);

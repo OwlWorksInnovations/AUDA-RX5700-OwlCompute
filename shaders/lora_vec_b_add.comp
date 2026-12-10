@@ -1,0 +1,30 @@
+#version 450
+
+// In-place Y[m, n] += scale * sum_{r=0..R-1} Tmp[m, r] * B[n, r].
+// Grid: (cdiv(N, 256), M, 1), local_size = (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Tmp { float tmp[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int R;
+    float scale;
+} pc;
+
+void main() {
+    const int n = int(gl_GlobalInvocationID.x);
+    const int m = int(gl_WorkGroupID.y);
+    if (n >= pc.N || m >= pc.M) return;
+
+    const int toff = m * pc.R;
+    const int boff = n * pc.R;
+    float acc = 0.0;
+    for (int r = 0; r < pc.R; ++r) {
+        acc += tmp[toff + r] * b[boff + r];
+    }
+    y[m * pc.N + n] += pc.scale * acc;
+}

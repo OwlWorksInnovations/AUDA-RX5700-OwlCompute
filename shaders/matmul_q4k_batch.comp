@@ -1,0 +1,101 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Shared-weight batch Q4_K matmul for M = 2..8 (speculative verification / small prefill):
+// Loads each super-block ONCE into registers, then accumulates across all M rows.
+// Grid: (cdiv(N, 4), 1, 1), local_size = (32, 4, 1).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A4 { vec4 a4[]; };
+layout(std430, binding = 1) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 1) readonly buffer W2 { uvec2 w2[]; };
+layout(std430, binding = 2) writeonly buffer C { float c[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+
+layout(push_constant) uniform Push {
+    int M;
+    int N;
+    int K;
+    int has_bias;
+} pc;
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int col = int(gl_WorkGroupID.x) * 4 + int(gl_LocalInvocationID.y);
+    if (col >= pc.N) return;
+
+    const int nb = pc.K >> 8;
+    const int sb_lane = lane >> 4;
+    const int l16 = lane & 15;
+    const int ch = l16 >> 2;
+    const int qi = l16 & 3;
+    const int w_row = col * nb * 9;
+    const int k4_stride = pc.K >> 2;
+    const uint sh16 = uint((ch & 1) * 16);
+    const f16vec2 k1024 = f16vec2(float16_t(-1024.0));
+
+    float acc[8];
+    [[unroll]] for (int m = 0; m < 8; ++m) acc[m] = 0.0;
+
+    for (int b = sb_lane; b < nb; b += 2) {
+        const int wb4 = w_row + b * 9;
+        const uvec4 hdr = w4[wb4];
+        const uvec2 q2 = w2[wb4 * 2 + 2 + ch * 4 + qi];
+
+        const vec2 dm = unpackHalf2x16(hdr.x);
+        const uint y16 = (hdr.y >> sh16) & 0xFFFFu;
+        const uint z16 = (hdr.z >> sh16) & 0xFFFFu;
+        const uint w16 = (hdr.w >> sh16) & 0xFFFFu;
+        const bool lo_ch = (ch < 2);
+        const uint sc0 = lo_ch ? (y16 & 63u) : ((w16 & 15u) | ((y16 >> 2) & 48u));
+        const uint sc1 = lo_ch ? ((y16 >> 8) & 63u) : (((w16 >> 8) & 15u) | ((y16 >> 10) & 48u));
+        const uint m0  = lo_ch ? (z16 & 63u) : (((w16 >> 4) & 15u) | ((z16 >> 2) & 48u));
+        const uint m1  = lo_ch ? ((z16 >> 8) & 63u) : ((w16 >> 12) | ((z16 >> 10) & 48u));
+        const float d0 = dm.x * float(sc0), min0 = -dm.y * float(m0);
+        const float d1 = dm.x * float(sc1), min1 = -dm.y * float(m1);
+
+        const uint u0 = q2.x, u1 = q2.y;
+        const f16vec2 wl0e = unpackFloat2x16((u0 & 0x000F000Fu) | 0x64006400u) + k1024;
+        const f16vec2 wl0o = unpackFloat2x16(((u0 >> 8) & 0x000F000Fu) | 0x64006400u) + k1024;
+        const f16vec2 wh0e = unpackFloat2x16(((u0 >> 4) & 0x000F000Fu) | 0x64006400u) + k1024;
+        const f16vec2 wh0o = unpackFloat2x16(((u0 >> 12) & 0x000F000Fu) | 0x64006400u) + k1024;
+        const f16vec2 wl1e = unpackFloat2x16((u1 & 0x000F000Fu) | 0x64006400u) + k1024;
+        const f16vec2 wl1o = unpackFloat2x16(((u1 >> 8) & 0x000F000Fu) | 0x64006400u) + k1024;
+        const f16vec2 wh1e = unpackFloat2x16(((u1 >> 4) & 0x000F000Fu) | 0x64006400u) + k1024;
+        const f16vec2 wh1o = unpackFloat2x16(((u1 >> 12) & 0x000F000Fu) | 0x64006400u) + k1024;
+
+        const int k4_base = (b << 6) + ch * 16 + qi * 2;
+        for (int m = 0; m < pc.M; ++m) {
+            const int k4 = m * k4_stride + k4_base;
+            const vec4 alo0 = a4[k4 + 0], alo1 = a4[k4 + 1];
+            const vec4 ahi0 = a4[k4 + 8], ahi1 = a4[k4 + 9];
+
+            f16vec2 dlo = fma(f16vec2(alo0.x, alo0.z), wl0e,
+                              f16vec2(alo0.y, alo0.w) * wl0o);
+            dlo = fma(f16vec2(alo1.x, alo1.z), wl1e, dlo);
+            dlo = fma(f16vec2(alo1.y, alo1.w), wl1o, dlo);
+
+            f16vec2 dhi = fma(f16vec2(ahi0.x, ahi0.z), wh0e,
+                              f16vec2(ahi0.y, ahi0.w) * wh0o);
+            dhi = fma(f16vec2(ahi1.x, ahi1.z), wh1e, dhi);
+            dhi = fma(f16vec2(ahi1.y, ahi1.w), wh1o, dhi);
+
+            const vec4 slo = alo0 + alo1, shi = ahi0 + ahi1;
+            const float sum_lo = (slo.x + slo.y) + (slo.z + slo.w);
+            const float sum_hi = (shi.x + shi.y) + (shi.z + shi.w);
+            acc[m] += fma(d0, float(dlo.x) + float(dlo.y),
+                      fma(min0, sum_lo,
+                      fma(d1, float(dhi.x) + float(dhi.y), min1 * sum_hi)));
+        }
+    }
+
+    for (int m = 0; m < pc.M; ++m) {
+        float s = subgroupClusteredAdd(acc[m], 32);
+        if (lane == 0) {
+            if (pc.has_bias != 0) s += bias[col];
+            c[m * pc.N + col] = s;
+        }
+    }
+}

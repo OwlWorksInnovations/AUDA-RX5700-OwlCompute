@@ -463,14 +463,23 @@ VRAM):
 | OwlCompute v10 (GPU-chained `decode_greedy_batch`) | 425 ms (301 tok/s) | 293.1 ms (218.3 tok/s) | 0.29× / 1.54× |
 | **OwlCompute v12 (`dequant_*_f16` + packed-FP16 GEMM + fused QKV)** | 64.1 ms (1,997.9 tok/s) | 292.4 ms (218.9 tok/s) | 1.91× (+91%) / 1.55× (+55%) |
 | **OwlCompute v13 (Split-K `gemm_ql0t` + 8-lane Q4_K/Q5_K/Q6_K + 256-th RMSNorm)** | **55.1 ms (2,324.4 tok/s)** | **287.4 ms (222.7 tok/s)** | **2.23× (+123%) / 1.57× (+57%)** |
+| **OwlCompute v14 (Fused SwiGLU FP16 output + C++ runner LoRA + M=2..8 batch verify)** | **55.1 ms (2,324.0 tok/s)** | **282.3 ms (226.7 tok/s)** | **2.23× (+123%) / 1.60× (+60%)** |
 
 Recent multi-model RX 5700 GGUF benchmarks (128-token prefill + 64-token GPU-chained greedy decode, median of 5 warmed runs):
 
 | Model (`Q4_K_M`, all layers on GPU) | Prefill (128 tok) | Decode (64 tok) |
 |---|---:|---:|
-| **Qwen2.5-1.5B-Instruct** (28L, H=1536, 1.44 GiB) | **55.1 ms (2,324.4 tok/s)** | **287.4 ms (222.7 tok/s)** |
-| **Qwen3.5-2B** (24L hybrid 18 DeltaNet + 6 Attn, H=2048, vocab=248K, 1.70 GiB) | **94.1 ms (1,360.6 tok/s)** | **309.9 ms (206.5 tok/s)** |
-| **Qwen3-8B** (36L, H=4096, heads=32/8, 5.75 GiB) | **325.5 ms (393.2 tok/s)** | **1,074.5 ms (59.6 tok/s)** |
+| **Qwen2.5-1.5B-Instruct** (28L, H=1536, 1.44 GiB) | **55.1 ms (2,324.0 tok/s)** | **282.3 ms (226.7 tok/s)** |
+| **Qwen3.5-2B** (24L hybrid 18 DeltaNet + 6 Attn, H=2048, vocab=248K, 1.70 GiB) | **93.6 ms (1,367.3 tok/s)** | **307.3 ms (208.3 tok/s)** |
+| **Qwen3-8B** (36L, H=4096, heads=32/8, 5.75 GiB) | **325.8 ms (392.9 tok/s)** | **1,038.9 ms (61.6 tok/s)** |
+
+Additional GGUF runner capabilities & measured throughput:
+- **Fused C++ runner LoRA (`lora_vec_a`, `lora_vec_b_add`)**: attaches PEFT or `.gguf` LoRA adapters directly inside `OwlGGUFRunner` and `OwlQwen35Runner` (both decode & prefill, instead of falling back to Python): **154.9 tok/s** on `Qwen2.5-1.5B` and **149.8 tok/s** on `Qwen3.5-2B` with rank-16 adapters active on all projections (`greedy_eq=True`).
+- **Lossless greedy speculative decoding (`python/owlcompute/speculative.py`, `--speculative` / `--draft`)**: batch verification (`owl_gguf_verify_batch`, `owl_qwen35_verify_batch` + DeltaNet `conv_state`/`ssm_state` GPU snapshot/restore) powered by shared-weight `M=2..8` batch quantized kernels (`matmul_q4k_batch`, `matmul_q5k_batch`, `matmul_q6k_batch`). On structured JSON generation (`tests/test_speculative.py`), reaches **272.5 tok/s** (`Qwen2.5-1.5B`, 80.6% acceptance), **215.7 tok/s** (`Qwen3.5-2B`, 83.3% acceptance), and **83.9 tok/s** (`Qwen3-8B`, 80.3% acceptance) with 100% exact greedy token parity.
+- **OpenAI-compatible local HTTP server (`examples/serve_gguf.py`)**: zero-dependency `ThreadingHTTPServer` exposing `/v1/models`, `/v1/chat/completions`, and `/v1/completions` (both JSON and SSE `stream: true`) with `--lora`, `--speculative`, and `--draft`:
+  ```bash
+  python examples/serve_gguf.py model.gguf --port 8000 --speculative --lora adapter.gguf
+  ```
 
 Key RDNA1 decode optimizations:
 - **Occupancy-driven `gemm_ql0{t,n}` prefill + Split-K**: routes aligned prefill shapes (including `N >= 1024, M >= 64` and long-K `wdown`) through the pipelined `gemm_ql0` kernel with dynamic Split-K (`target_wg` across 36 CUs + `sum_chunks`), avoiding CU-tail starvation on medium tiles (`tiles128 < 72`).
@@ -519,8 +528,11 @@ reports the maximum weight difference; the current result is below `1e-5`.
 | `examples/check_ops.py` | ok (fp16 max rel err 5.8e-4) |
 | `examples/transformer_lora.py` full / LoRA / QLoRA (200 steps) | acc 100% / 96.7% / 96.7% |
 | `examples/check_mixed.py` | fp16 / fp16p rel err ~7e-4 / ~1e-3 on C, dA, dB |
-| `examples/check_gguf.py` | **all ok** — `Q8_0` (`4.2e-7`), `Q4_K` (`5.8e-4`), `Q6_K` (`5.1e-4`), `F16` (`3.2e-7`), `attn_kv` (`2.2e-7`) |
+| `examples/check_gguf.py` | **all ok** — `Q8_0` (`4.2e-7`), `Q4_K` (`M=3: 7.2e-4`, `M=32: 9.7e-4`), `Q6_K` (`M=3: 4.3e-4`, `M=32: 8.5e-4`), `F16` (`3.2e-7`), `attn_kv` (`2.2e-7`) |
 | `tests/test_qwen35_ops.py` | **FAILURES: 0** — conv1d/deltanet/gated_rmsnorm/qgate_split/sigmoid_mul/rope partial/Q5_K/Q8_0/Q4_K + 24-tok runner parity |
+| `tests/test_runner_lora.py` | **PASS** — C++ runner LoRA vs Python fallback (`greedy_eq=True`), 154.9 tok/s Qwen2.5-1.5B, 149.8 tok/s Qwen3.5-2B |
+| `tests/test_speculative.py` | **PASS** — lossless greedy speculative vs baseline (`exact_eq=True`), 272.5 / 215.7 / 83.9 tok/s across 3 models |
+| `examples/serve_gguf.py` | **PASS** — `/v1/models` and `/v1/chat/completions` (`stream=false` and `stream=true` SSE) smoke test |
 | `examples/check_yolo_ops.py` | **all ok** — `conv2d` (`3×3`, `1×1`, depthwise), `maxpool2d`, `upsample2d`, `concat_ch` |
 
 ## Environment variables
