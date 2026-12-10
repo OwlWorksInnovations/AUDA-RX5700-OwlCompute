@@ -662,6 +662,13 @@ OwlTensor* owl_qlayer_forward(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* layo
                layer->layer->forward(h->tensor, row_layout(layout, offsets), store));
 }
 
+OwlTensor* owl_qlayer_forward_kv(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* k_cache,
+                                 OwlTensor* v_cache, int pos0) {
+  OWL_CAPI_TRY(layer && layer->layer && check_tensor(h) && check_tensor(k_cache) &&
+                   check_tensor(v_cache),
+               layer->layer->forward_kv(h->tensor, k_cache->tensor, v_cache->tensor, pos0));
+}
+
 int owl_qlayer_backward(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* dh_out, OwlTensor* layout,
                         const int* offsets, int need_dx, OwlTensor** dx) {
   if (dx) *dx = nullptr;
@@ -1088,14 +1095,19 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
   const int H = r->hidden, F = r->ffn, nH = r->heads, nKV = r->kv_heads, D = r->head_dim;
   const int q_cols = nH * D, kv_cols = nKV * D;
 
-  // 1. GPU Embedding lookup (Q4_K directly in VRAM; optionally chained from out_ids_host[tok_slot]!)
+  // 1. GPU Embedding lookup (Q4_K or F16 directly in VRAM; optionally chained from out_ids_host[tok_slot]!)
   if (r->emb_type == 12) {
     struct EmbPush { int token_id, H, tok_slot; } ep{token_id, H, tok_slot};
     ctx.dispatch("embedding_q4k",
                  {r->emb_w.buffer().get(), r->h.buffer().get(), r->out_ids_host.get()}, &ep,
                  sizeof(ep), static_cast<std::uint32_t>(H / 256), 1u, 1u, 1u << 1);
+  } else if (r->emb_type == 1) {
+    struct EmbPush { int token_id, H, tok_slot; } ep{token_id, H, tok_slot};
+    ctx.dispatch("embedding_f16_slot",
+                 {r->emb_w.buffer().get(), r->h.buffer().get(), r->out_ids_host.get()}, &ep,
+                 sizeof(ep), static_cast<std::uint32_t>(((H / 2) + 255) / 256), 1u, 1u, 1u << 1);
   } else {
-    throw std::runtime_error("owl_gguf_decode_greedy currently supports Q4_K embeddings");
+    throw std::runtime_error("owl_gguf_decode_greedy supports Q4_K and F16 embeddings");
   }
 
   // 2. Initial RMSNorm for layer 0 (writes both xn fp32 and pre-swizzled xn_f16)
@@ -1238,10 +1250,11 @@ void record_decode_step(OwlGGUFRunner* r, int token_id, int tok_slot, int pos0, 
                  &rp_down, sizeof(rp_down), 1u, 1u, 1u, (1u << 0) | (1u << 3) | (1u << 4));
   }
 
-  // 4. LM Head + 2-stage GPU argmax
+  // 4. LM Head + 2-stage GPU argmax (skip argmax when out_slot == -2 for decode_logits)
   owl::Tensor no_bias;
   dispatch_gguf_mv(ctx, r->xn, r->lm_head_w, r->logits, no_bias, r->vocab, H, r->lm_head_type,
                    &r->xn_f16);
+  if (out_slot == -2) return;
 
   struct ArgPush { int n, stage, out_slot; };
   ArgPush a0{r->vocab, 0, -1};
@@ -1265,6 +1278,18 @@ int owl_gguf_decode_greedy(OwlGGUFRunner* r, int token_id, int pos0) {
     int next_id = 0;
     r->ctx->download(*r->pidx_host, &next_id, sizeof(next_id));
     return next_id;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_gguf_decode_logits(OwlGGUFRunner* r, int token_id, int pos0, float* out_logits) {
+  if (!r || !out_logits) return -1;
+  try {
+    record_decode_step(r, token_id, -1, pos0, -2);
+    r->logits.download(out_logits, static_cast<std::size_t>(r->vocab) * sizeof(float));
+    return 0;
   } catch (const std::exception& e) {
     set_error(e);
     return -1;
@@ -1297,16 +1322,22 @@ owl::Tensor gguf_forward_layers(OwlGGUFRunner* r, const int* token_ids, int T, i
   auto& ctx = *r->ctx;
   const int H = r->hidden, F = r->ffn, nH = r->heads, nKV = r->kv_heads, D = r->head_dim;
   const int q_cols = nH * D, kv_cols = nKV * D;
-  if (r->emb_type != 12) {
-    throw std::runtime_error("owl_gguf_prefill currently supports Q4_K embeddings");
-  }
   ctx.upload_inline(*r->out_ids_host, token_ids, static_cast<std::size_t>(T) * sizeof(int));
   owl::Tensor h = owl::tensor_zeros(r->ctx, {T, H}, owl::DType::Float32, false);
   struct EmbPush { int token_id, H, tok_slot; } ep{0, H, -2};
-  ctx.dispatch("embedding_q4k",
-               {r->emb_w.buffer().get(), h.buffer().get(), r->out_ids_host.get()}, &ep,
-               sizeof(ep), static_cast<std::uint32_t>(H / 256), static_cast<std::uint32_t>(T),
-               1u, 1u << 1);
+  if (r->emb_type == 12) {
+    ctx.dispatch("embedding_q4k",
+                 {r->emb_w.buffer().get(), h.buffer().get(), r->out_ids_host.get()}, &ep,
+                 sizeof(ep), static_cast<std::uint32_t>(H / 256), static_cast<std::uint32_t>(T),
+                 1u, 1u << 1);
+  } else if (r->emb_type == 1) {
+    ctx.dispatch("embedding_f16_slot",
+                 {r->emb_w.buffer().get(), h.buffer().get(), r->out_ids_host.get()}, &ep,
+                 sizeof(ep), static_cast<std::uint32_t>(((H / 2) + 255) / 256),
+                 static_cast<std::uint32_t>(T), 1u, 1u << 1);
+  } else {
+    throw std::runtime_error("owl_gguf_prefill supports Q4_K and F16 embeddings");
+  }
   for (int i = 0; i < r->n_layers; ++i) {
     const auto& L = r->layers[static_cast<std::size_t>(i)];
     owl::Tensor xn = owl::rms_norm(h, L.ln1, r->eps);

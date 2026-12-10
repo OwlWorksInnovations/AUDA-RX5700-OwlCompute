@@ -667,18 +667,64 @@ class Qwen:
         last = owl.rms_norm(last, self.norm, self.cfg.eps)
         return owl.matmul(last, self.lm_head, trans_b=True).numpy()[0]
 
-    def generate(self, ids: Sequence[int], max_new: int = 80,
-                 stop: Sequence[int] = ()) -> List[int]:
-        """Greedy decoding (recomputes the whole sequence per token; no KV cache)."""
-        ids = list(ids)
+    def _step_kv(self, ids: Sequence[int], kv_caches, pos0: int) -> np.ndarray:
+        """Run T tokens through all layers using temporary FP16 KV caches; return last logits."""
+        c = self.cfg
+        T = len(ids)
+        id_t = self.ctx.tensor((T,), dtype=np.int32, data=np.asarray(ids, np.int32))
+        h = owl.embedding(self.embed, id_t)
+        scale = 1.0 / math.sqrt(c.head_dim)
+        for layer, (kc, vc) in zip(self.layers, kv_caches):
+            if self.fused:
+                h = self._fused_layer(layer).forward_kv(h, kc, vc, pos0)
+            else:
+                xn = owl.rms_norm(h, layer.ln1, c.eps)
+                P = layer.proj
+                q = P["q_proj"](xn)
+                k = P["k_proj"](xn)
+                v = P["v_proj"](xn)
+                owl.rope_pos_(q, c.heads, c.head_dim, pos0, c.rope_theta, 0)
+                owl.rope_pos_(k, c.kv_heads, c.head_dim, pos0, c.rope_theta, 0)
+                owl.kv_cache_write_(k, v, kc, vc, pos0)
+                att = owl.attn_kv(q, kc, vc, c.heads, c.kv_heads, c.head_dim, pos0, scale)
+                h = owl.add(h, P["o_proj"](att))
+                xn2 = owl.rms_norm(h, layer.ln2, c.eps)
+                f = owl.silu_mul(P["gate_proj"](xn2), P["up_proj"](xn2))
+                h = owl.add(h, P["down_proj"](f))
+        last = owl.slice_rows(h, T - 1, 1) if T > 1 else h
+        last = owl.rms_norm(last, self.norm, c.eps)
+        return owl.matmul_gguf(last, self.lm_head, c.vocab, c.hidden, 1).numpy()[0]
+
+    def generate_kv(self, ids: Sequence[int], max_new: int = 80,
+                    stop: Sequence[int] = (), select_token=None) -> List[int]:
+        """Fast KV-cached generation (temporary FP16 cache allocated per call)."""
+        c = self.cfg
+        max_seq = len(ids) + max_new + 1
+        kv_col = c.kv_heads * c.head_dim
+        kv_caches = [
+            (self.ctx.zeros((max_seq, kv_col), dtype=np.float16),
+             self.ctx.zeros((max_seq, kv_col), dtype=np.float16))
+            for _ in self.layers
+        ]
+        stops = set(stop)
+        logits = self._step_kv(ids, kv_caches, 0)
+        pos = len(ids)
         out: List[int] = []
         for _ in range(max_new):
-            nxt = int(np.argmax(self.next_logits(ids)))
-            if nxt in stop:
+            nxt = int(select_token(logits, out)) if select_token is not None else int(np.argmax(logits))
+            if nxt in stops:
                 break
             out.append(nxt)
-            ids.append(nxt)
+            if len(out) >= max_new:
+                break
+            logits = self._step_kv([nxt], kv_caches, pos)
+            pos += 1
         return out
+
+    def generate(self, ids: Sequence[int], max_new: int = 80,
+                 stop: Sequence[int] = ()) -> List[int]:
+        """Greedy decoding with KV cache."""
+        return self.generate_kv(ids, max_new, stop=stop)
 
     # Activation bytes one layer keeps for backward, per token (measured
     # estimate for fp32 activations; scales with hidden/ffn size).

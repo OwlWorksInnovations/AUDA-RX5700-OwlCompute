@@ -447,6 +447,73 @@ Tensor QwenLayer::forward(const Tensor& h, const RowLayout& lay, int store) {
   return out;
 }
 
+Tensor QwenLayer::forward_kv(const Tensor& h, const Tensor& kc, const Tensor& vc, int pos0) const {
+  if (h.dtype() != DType::Float32 || h.shape().size() != 2 || h.shape()[1] != hidden_ ||
+      h.shape()[0] <= 0)
+    fail("QwenLayer::forward_kv: input must be fp32 [T, hidden]");
+  const int T = static_cast<int>(h.shape()[0]);
+  const int H = hidden_, F = ffn_, R = rank_;
+  const int hq = heads_ * hd_, hkv = kv_heads_ * hd_, nqkv = hq + 2 * hkv;
+  const std::shared_ptr<Context> cp = h.context_ptr();
+  Context& ctx = *cp;
+  const bool has_lora = (scale_ != 0.0f && R > 0);
+
+  Tensor xn = rms_norm(h, w_.ln1, eps_);
+  Tensor qkv = matmul_gguf(xn, w_.w_qkv, nqkv, H, 1, &w_.b_qkv);
+  Tensor q = f32(cp, T, hq);
+  Tensor k = f32(cp, T, hkv);
+  Tensor v = f32(cp, T, hkv);
+  struct SplitPush {
+    int T, hq, hkv;
+  } spc{T, hq, hkv};
+  ctx.dispatch("split_qkv_f32", {buf(qkv), buf(q), buf(k), buf(v)}, &spc, sizeof(spc),
+               cdiv(static_cast<std::int64_t>(T) * nqkv, 256), 1u, 1u,
+               (1u << 1) | (1u << 2) | (1u << 3));
+
+  if (has_lora) {
+    Tensor aqkv = w_.a_qkv.detached();
+    Tensor bqkv = w_.b_qkv_lora.detached();
+    Tensor ax_q = matmul(xn, slice_rows(aqkv, 0, R), false, true);
+    q = lora_add(q, ax_q, slice_rows(bqkv, 0, hq), scale_);
+    Tensor ax_k = matmul(xn, slice_rows(aqkv, R, R), false, true);
+    k = lora_add(k, ax_k, slice_rows(bqkv, hq, hkv), scale_);
+    Tensor ax_v = matmul(xn, slice_rows(aqkv, 2 * R, R), false, true);
+    v = lora_add(v, ax_v, slice_rows(bqkv, hq + hkv, hkv), scale_);
+  }
+
+  rope_pos_(q, heads_, hd_, pos0, theta_, 0);
+  rope_pos_(k, kv_heads_, hd_, pos0, theta_, 0);
+  kv_cache_write_(k, v, kc, vc, pos0);
+  Tensor att = attn_kv(q, kc, vc, heads_, kv_heads_, hd_, pos0,
+                       1.0f / std::sqrt(static_cast<float>(hd_)));
+
+  Tensor wo = matmul_gguf(att, w_.w_o, H, hq, 1, nullptr);
+  if (has_lora) {
+    Tensor ax_o = matmul(att, w_.a_o.detached(), false, true);
+    wo = lora_add(wo, ax_o, w_.b_o.detached(), scale_);
+  }
+  Tensor h_mid = add(h, wo);
+
+  Tensor xn2 = rms_norm(h_mid, w_.ln2, eps_);
+  Tensor gu = matmul_gguf(xn2, w_.w_gu, 2 * F, H, 1, nullptr);
+  Tensor ax_gu = has_lora ? matmul(xn2, w_.a_gu.detached(), false, true) : Tensor();
+  Tensor f = f32(cp, T, F);
+  struct SiluGuPush {
+    int T, F_dim, R;
+    float scale;
+  } sgpc{T, F, has_lora ? R : 0, has_lora ? scale_ : 0.0f};
+  const Buffer* ax_buf = ax_gu.valid() ? buf(ax_gu) : buf(gu);
+  ctx.dispatch("silu_gu_f32", {buf(gu), ax_buf, buf(w_.b_gu), buf(f)}, &sgpc, sizeof(sgpc),
+               cdiv(static_cast<std::int64_t>(T) * F, 256), 1u, 1u, 1u << 3);
+
+  Tensor dn = matmul_gguf(f, w_.w_d, H, F, 1, nullptr);
+  if (has_lora) {
+    Tensor ax_d = matmul(f, w_.a_d.detached(), false, true);
+    dn = lora_add(dn, ax_d, w_.b_d.detached(), scale_);
+  }
+  return add(h_mid, dn);
+}
+
 Tensor QwenLayer::backward(const Tensor& h, const Tensor& dh_out, const RowLayout& lay,
                            bool need_dx) {
   check_layout(h, hidden_, lay, "QwenLayer::backward");

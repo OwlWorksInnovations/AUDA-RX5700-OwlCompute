@@ -1,0 +1,42 @@
+#version 450
+
+// f = silu(g + scale * ax_g @ B_g^T) * (u + scale * ax_u @ B_u^T)
+// from interleaved gu2 [T, 2*F_dim] FP32, ax [T, 2*R] FP32, B [2*F_dim, R] FP32.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer GU { vec2 gu2[]; };
+layout(std430, binding = 1) readonly buffer AX { float ax[]; };
+layout(std430, binding = 2) readonly buffer B { float b[]; };
+layout(std430, binding = 3) writeonly buffer F { float f[]; };
+
+layout(push_constant) uniform Push {
+    int T;
+    int F_dim;
+    int R;
+    float scale;
+} pc;
+
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.T * pc.F_dim) return;
+    const int t = idx / pc.F_dim;
+    const int j = idx - t * pc.F_dim;
+    const vec2 pair = gu2[idx];
+    float g = pair.x;
+    float u = pair.y;
+    if (pc.R > 0 && pc.scale != 0.0) {
+        const int ax_g = t * (2 * pc.R);
+        const int ax_u = ax_g + pc.R;
+        const int bg = (2 * j) * pc.R;
+        const int bu = (2 * j + 1) * pc.R;
+        float dg = 0.0;
+        float du = 0.0;
+        for (int r = 0; r < pc.R; ++r) {
+            dg += ax[ax_g + r] * b[bg + r];
+            du += ax[ax_u + r] * b[bu + r];
+        }
+        g += pc.scale * dg;
+        u += pc.scale * du;
+    }
+    f[idx] = (g / (1.0 + exp(-g))) * u;
+}

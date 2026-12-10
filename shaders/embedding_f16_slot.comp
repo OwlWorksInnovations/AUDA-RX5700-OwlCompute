@@ -1,0 +1,27 @@
+#version 450
+
+// Embedding lookup for FP16 table [vocab, H] supporting tok_slot chaining:
+//   tok_slot == -2: tid = tok_buf[gl_WorkGroupID.y]
+//   tok_slot >=  0: tid = tok_buf[tok_slot]
+//   tok_slot == -1: tid = pc.token_id
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W2 { uint w2[]; };
+layout(std430, binding = 1) writeonly buffer Out { vec2 o2[]; };
+layout(std430, binding = 2) readonly buffer TokBuf { int tok_buf[]; };
+
+layout(push_constant) uniform Push {
+    int token_id;
+    int H;
+    int tok_slot;
+} pc;
+
+void main() {
+    const int r = int(gl_WorkGroupID.y);
+    const int h2 = pc.H >> 1;
+    const int col = int(gl_GlobalInvocationID.x);
+    if (col >= h2) return;
+    const int tid_tok = (pc.tok_slot == -2) ? tok_buf[r]
+                      : ((pc.tok_slot >= 0) ? tok_buf[pc.tok_slot] : pc.token_id);
+    o2[r * h2 + col] = unpackHalf2x16(w2[tid_tok * h2 + col]);
+}

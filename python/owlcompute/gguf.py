@@ -294,6 +294,27 @@ class GGUFLinear:
         self.lora_b = ctx.tensor(b.shape, dtype=np.float32, data=b.astype(np.float32, copy=False))
         self.lora_scale = float(scale)
 
+    def clear_lora(self) -> None:
+        self.lora_a = None
+        self.lora_b = None
+        self.lora_scale = 0.0
+
+    @classmethod
+    def from_array(cls, ctx: owl.Context, w_arr: np.ndarray, ggml_type: int,
+                   b_arr: Optional[np.ndarray] = None) -> "GGUFLinear":
+        obj = cls.__new__(cls)
+        obj.N, obj.K = int(w_arr.shape[0]), int(w_arr.shape[1])
+        obj.ggml_type = int(ggml_type)
+        dt = np.float16 if ggml_type == GGML_F16 else np.float32
+        arr = np.ascontiguousarray(w_arr, dtype=dt)
+        obj.w = ctx.tensor((obj.N, obj.K), dtype=dt, data=arr)
+        obj.bias = (ctx.tensor((obj.N,), dtype=np.float32, data=np.ascontiguousarray(b_arr, np.float32))
+                    if b_arr is not None else None)
+        obj.lora_a = None
+        obj.lora_b = None
+        obj.lora_scale = 0.0
+        return obj
+
     def __call__(self, x: owl.Tensor) -> owl.Tensor:
         y = owl.matmul_gguf(x, self.w, self.N, self.K, self.ggml_type, self.bias)
         if self.lora_a is not None and self.lora_b is not None:
@@ -382,13 +403,16 @@ class GGUFModel:
                 GGUFLayer(ctx, gf, i, max_seq, self.kv_heads, self.head_dim)
                 for i in range(self.n_layers)
             ]
-            # Build C++ zero-overhead decode runner when embedding is Q4_K (tied or separate)
+            # Build C++ zero-overhead decode runner when embedding is Q4_K or F16 (tied or separate)
             self._runner: Optional[owl.GGUFRunner] = None
             self._has_lora = False
-            if self._emb_type == GGML_Q4_K:
-                emb_t = self.lm_head.w if out_name == "token_embd.weight" else ctx.tensor(
-                    (self._emb_bytes.size,), dtype=np.int8, data=self._emb_bytes.view(np.int8))
-                self._emb_q4k_gpu = emb_t
+            if self._emb_type in (GGML_Q4_K, GGML_F16):
+                if self._emb_type == GGML_F16:
+                    emb_t = self._emb_gpu
+                else:
+                    emb_t = self.lm_head.w if out_name == "token_embd.weight" else ctx.tensor(
+                        (self._emb_bytes.size,), dtype=np.int8, data=self._emb_bytes.view(np.int8))
+                    self._emb_q4k_gpu = emb_t
                 ffn = self.layers[0].wgate.N
                 r = owl.GGUFRunner(
                     ctx, self.n_layers, self.hidden, ffn, self.heads, self.kv_heads,
@@ -422,6 +446,129 @@ class GGUFModel:
             self._runner.set_lora(idx, self._RUNNER_SLOTS[attr], lin.lora_a, lin.lora_b, sc)
             return True
         return False
+
+    def clear_lora(self) -> None:
+        """Detach all LoRA adapters from every layer and the C++ runner."""
+        for i, layer in enumerate(self.layers):
+            for attr, slot in self._RUNNER_SLOTS.items():
+                lin = getattr(layer, attr, None)
+                if lin is not None:
+                    lin.clear_lora()
+                if self._runner is not None:
+                    self._runner.set_lora(i, slot, None, None, 0.0)
+            for extra in ("wqkv", "wz", "wout"):
+                lin = getattr(layer, extra, None)
+                if lin is not None:
+                    lin.clear_lora()
+        self._has_lora = False
+
+    @classmethod
+    def from_hf(cls, ctx: owl.Context, model: str | Path, max_seq: int = 2048,
+                verbose: bool = True) -> "GGUFModel":
+        """Load a HuggingFace safetensors Qwen2/Qwen3 checkpoint directly in FP16 with KV cache."""
+        from safetensors import safe_open
+        import torch
+        from owlcompute.qwen import QwenConfig, resolve_model_dir
+
+        t0 = time.perf_counter()
+        model_dir = resolve_model_dir(str(model))
+        cfg = QwenConfig.from_dir(model_dir)
+        files = sorted(model_dir.glob("*.safetensors"))
+        if not files:
+            raise FileNotFoundError(f"No .safetensors files in {model_dir}")
+        tensors = {}
+        for f in files:
+            h = safe_open(str(f), framework="pt")
+            for k in h.keys():
+                tensors[k] = (h, k)
+
+        def arr(name: str, fp16: bool = True) -> np.ndarray:
+            h, k = tensors[name]
+            t = h.get_tensor(k).float()
+            if fp16:
+                t = t.clamp(-65000, 65000).to(torch.float16)
+            return np.ascontiguousarray(t.numpy())
+
+        m = cls.__new__(cls)
+        m.ctx = ctx
+        m.max_seq = int(max_seq)
+        m.pos = 0
+        m.arch = "qwen3" if "model.layers.0.self_attn.q_norm.weight" in tensors else "qwen2"
+        m.n_layers = cfg.layers
+        m.hidden = cfg.hidden
+        m.heads = cfg.heads
+        m.kv_heads = cfg.kv_heads
+        m.head_dim = cfg.head_dim
+        m.eps = cfg.eps
+        m.theta = cfg.rope_theta
+        m.rope_mode = 0
+        m.scale = 1.0 / math.sqrt(cfg.head_dim)
+        m.vocab = cfg.vocab
+        m._emb_type = GGML_F16
+        m._emb_bytes = None
+        emb_np = arr("model.embed_tokens.weight", fp16=True)
+        m._emb_gpu = ctx.tensor(emb_np.shape, dtype=np.float16, data=emb_np)
+        if cfg.tied or "lm_head.weight" not in tensors:
+            m.lm_head = GGUFLinear.from_array(ctx, emb_np, GGML_F16)
+            m.lm_head.w = m._emb_gpu
+        else:
+            m.lm_head = GGUFLinear.from_array(ctx, arr("lm_head.weight", fp16=True), GGML_F16)
+        m.final_norm = ctx.tensor((cfg.hidden,), dtype=np.float32,
+                                  data=arr("model.norm.weight", fp16=False))
+
+        m.layers = []
+        for i in range(cfg.layers):
+            p = f"model.layers.{i}."
+            L = GGUFLayer.__new__(GGUFLayer)
+            L.ln1 = ctx.tensor((cfg.hidden,), dtype=np.float32,
+                               data=arr(p + "input_layernorm.weight", fp16=False))
+            L.ln2 = ctx.tensor((cfg.hidden,), dtype=np.float32,
+                               data=arr(p + "post_attention_layernorm.weight", fp16=False))
+            for proj, attr in (("q_proj", "wq"), ("k_proj", "wk"), ("v_proj", "wv"), ("o_proj", "wo")):
+                wn = f"{p}self_attn.{proj}.weight"
+                bn = f"{p}self_attn.{proj}.bias"
+                b = arr(bn, fp16=False) if bn in tensors else None
+                setattr(L, attr, GGUFLinear.from_array(ctx, arr(wn, fp16=True), GGML_F16, b))
+            for proj, attr in (("gate_proj", "wgate"), ("up_proj", "wup"), ("down_proj", "wdown")):
+                setattr(L, attr, GGUFLinear.from_array(
+                    ctx, arr(f"{p}mlp.{proj}.weight", fp16=True), GGML_F16))
+            L.k_cache = ctx.zeros((m.max_seq, cfg.kv_heads * cfg.head_dim), dtype=np.float16)
+            L.v_cache = ctx.zeros((m.max_seq, cfg.kv_heads * cfg.head_dim), dtype=np.float16)
+            qn = p + "self_attn.q_norm.weight"
+            kn = p + "self_attn.k_norm.weight"
+            L.q_norm = ctx.tensor(tensors[qn][0].get_tensor(qn).shape, dtype=np.float32,
+                                  data=arr(qn, fp16=False)) if qn in tensors else None
+            L.k_norm = ctx.tensor(tensors[kn][0].get_tensor(kn).shape, dtype=np.float32,
+                                  data=arr(kn, fp16=False)) if kn in tensors else None
+            m.layers.append(L)
+
+        m._has_lora = False
+        r = owl.GGUFRunner(
+            ctx, m.n_layers, m.hidden, cfg.ffn, m.heads, m.kv_heads, m.head_dim, m.vocab,
+            m.eps, m.theta, m.rope_mode, m._emb_gpu, GGML_F16, m.final_norm, m.lm_head.w,
+            GGML_F16,
+        )
+        for i, L in enumerate(m.layers):
+            r.set_layer(
+                i,
+                [L.ln1, L.ln2, L.wq.w, L.wq.bias, L.wk.w, L.wk.bias, L.wv.w, L.wv.bias,
+                 L.wo.w, L.wo.bias, L.wgate.w, L.wup.w, L.wdown.w, L.k_cache, L.v_cache,
+                 L.q_norm, L.k_norm],
+                [L.wq.ggml_type, L.wk.ggml_type, L.wv.ggml_type, L.wo.ggml_type,
+                 L.wgate.ggml_type, L.wup.ggml_type, L.wdown.ggml_type],
+            )
+        m._runner = r
+        m.eos_id = int(json.loads((model_dir / "config.json").read_text(encoding="utf-8")).get("eos_token_id", 151645)
+                       if not isinstance(json.loads((model_dir / "config.json").read_text(encoding="utf-8")).get("eos_token_id", 151645), list)
+                       else json.loads((model_dir / "config.json").read_text(encoding="utf-8"))["eos_token_id"][0])
+        m.bos_id = 1
+        m.tokens = []
+        alloc, _ = ctx.memory()
+        if verbose:
+            print(f"[owl-hf] loaded {model_dir.name} ({m.arch}, {m.n_layers}L, H={m.hidden}, "
+                  f"heads={m.heads}/{m.kv_heads}, vocab={m.vocab}) in {time.perf_counter() - t0:.2f}s, "
+                  f"VRAM {alloc / 2**30:.2f} GiB", flush=True)
+        return m
 
     def load_lora(self, path: str | Path, scale: Optional[float] = None) -> int:
         """Overlay a PEFT directory or GGUF LoRA adapter onto all matching linear layers."""
@@ -532,9 +679,16 @@ class GGUFModel:
         pos0 = self.pos
         if pos0 + T > self.max_seq:
             raise RuntimeError(f"Sequence length {pos0 + T} exceeds max_seq={self.max_seq}")
-        if self._runner is not None and not self._has_lora and 1 < T <= 1024:
-            logits = self._runner.prefill(ids, pos0, self.vocab)
-            self.pos += T
+        if self._runner is not None and not self._has_lora and T > 1:
+            if T <= 1024:
+                logits = self._runner.prefill(ids, pos0, self.vocab)
+                self.pos += T
+                return logits
+            logits = None
+            for off in range(0, T, 512):
+                chunk = ids[off:off + 512]
+                logits = self._runner.prefill(chunk, self.pos, self.vocab)
+                self.pos += len(chunk)
             return logits
         h = self._embed(ids)
         for layer in self.layers:
@@ -585,7 +739,9 @@ class GGUFModel:
     def generate(self, prompt_ids: Sequence[int], max_new_tokens: int = 128,
                  temperature: float = 0.0, top_p: float = 0.9,
                  stop_ids: Optional[Sequence[int]] = None,
-                 on_token: Optional[Callable[[int], None]] = None) -> Tuple[List[int], float, float]:
+                 on_token: Optional[Callable[[int], None]] = None,
+                 select_token: Optional[Callable[[np.ndarray, List[int]], int]] = None
+                 ) -> Tuple[List[int], float, float]:
         """Generate tokens with KV cache. Returns (new_ids, prefill_tok_s, decode_tok_s)."""
         self.reset_cache()
         stops = set(stop_ids) if stop_ids is not None else {self.eos_id}
@@ -596,8 +752,14 @@ class GGUFModel:
         out: List[int] = []
         t_dec0 = time.perf_counter()
         rng = np.random.default_rng()
-        use_fast_greedy = (temperature <= 0.0 and self._runner is not None and not self._has_lora)
-        nxt = int(np.argmax(logits)) if temperature <= 0.0 else -1
+        use_fast_greedy = (
+            select_token is None and temperature <= 0.0
+            and self._runner is not None and not self._has_lora
+        )
+        if select_token is not None:
+            nxt = int(select_token(logits, out))
+        else:
+            nxt = int(np.argmax(logits)) if temperature <= 0.0 else -1
 
         if use_fast_greedy and on_token is None:
             # GPU-chained batch greedy decode (16-token chunks when checking stops, else full batch)
@@ -624,7 +786,7 @@ class GGUFModel:
             return out, pre_tps, dec_tps
 
         for _ in range(max_new_tokens):
-            if temperature > 0.0:
+            if select_token is None and temperature > 0.0:
                 z = (logits - np.max(logits)) / temperature
                 p = np.exp(z)
                 p /= p.sum()
@@ -640,13 +802,19 @@ class GGUFModel:
             out.append(nxt)
             if on_token is not None:
                 on_token(nxt)
-            if len(out) >= max_new_tokens:
+            if len(out) >= max_new_tokens or self.pos >= self.max_seq:
                 break
             if use_fast_greedy:
                 nxt = self.decode_greedy(nxt)
+            elif select_token is not None and self._runner is not None and not self._has_lora:
+                logits = self._runner.decode_logits(nxt, self.pos, self.vocab)
+                self.pos += 1
+                nxt = int(select_token(logits, out))
             else:
                 logits = self.forward([nxt])
-                if temperature <= 0.0:
+                if select_token is not None:
+                    nxt = int(select_token(logits, out))
+                elif temperature <= 0.0:
                     nxt = int(np.argmax(logits))
         t_dec = time.perf_counter() - t_dec0
         pre_tps = len(prompt_ids) / max(t_pre, 1e-9)

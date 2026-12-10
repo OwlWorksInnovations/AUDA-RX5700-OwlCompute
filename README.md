@@ -62,10 +62,24 @@ in the library, so there is no shader tooling at run time.
   Q4_K_M. Validated against HF transformers (`tests/qwen35_ref.py`,
   `tests/test_qwen35_gpu.py`, `tests/test_qwen35_ops.py`).
 - **YOLO / PyTorch CNN acceleration (`python/owlcompute/yolo.py`, `examples/run_yolo.py`)**:
-  GPU `conv2d` (`im2col` + packed-fp16/reg128 GEMM, zero-copy `1×1`, and
-  depthwise `dwconv2d`), fused `bias_act_nchw` (SiLU/Sigmoid), `maxpool2d`,
-  `upsample2d`, and `concat_ch`, with automatic Conv+BN folding for Ultralytics
-  YOLOv8 / YOLOv11 `.pt` models.
+  - **Compiled NHWC FP16 engine (`compile_torch_model`, `OwlVisionRunner`)**: traces
+    PyTorch YOLO/CNN graphs, folds Conv+BN+SiLU/Sigmoid, fuses residual `add`s,
+    aliases channel `cat`/`chunk` buffers zero-copy, and runs implicit-GEMM packed
+    FP16 convolutions + `dwconv2d`/`maxpool2d`/`upsample2d` in a single Vulkan
+    submit/flush with host-cached staging (`5.58 ms` e2e / **179.2 FPS**,
+    `3.04 ms` GPU core / **329.4 FPS** on YOLOv8n `640×640`, **234×** faster than
+    the eager per-layer wrapper).
+  - **Eager module wrapper (`accelerate_torch_model`)**: drop-in NCHW `conv2d`
+    (`im2col` + `fp16p`/`reg128`, depthwise `dwconv2d`), `maxpool2d`, `upsample2d`,
+    and `concat_ch`.
+- **Fast LoRA adapter evaluation (`examples/eval_lora.py`, `python/owlcompute/eval_lora.py`, `python/owlcompute/grammar.py`)**:
+  evaluates PEFT or `.gguf` LoRA adapters directly against HF safetensors checkpoints
+  (`GGUFModel.from_hf` in FP16) or `.gguf` models using the GPU KV cache—zero GGUF
+  conversion or game launch needed. Reports JSON parse rate, per-field accuracy,
+  confusion matrices, word counts, optional `--compare` side-by-side diffs, and
+  optional `--grammar` (`.gbnf` / built-in `json` / `--json-schema`) constrained
+  decoding (`decode_logits`). `train_qwen_lora.py --eval-data` also uses
+  `Qwen.generate_kv` (`QwenLayer::forward_kv`) for per-epoch accuracy checkpointing.
 - **Universal LoRA (`python/owlcompute/lora.py`)**: `OwlLoRALinear` (FP16,
   FP32, and INT8 QLoRA with PEFT safetensors save/load), `GGUFModel.load_lora`
   (PEFT or `.gguf` LoRA), and `merge_conv_lora` for YOLO/CNN models.
@@ -533,7 +547,8 @@ reports the maximum weight difference; the current result is below `1e-5`.
 | `tests/test_runner_lora.py` | **PASS** — C++ runner LoRA vs Python fallback (`greedy_eq=True`), 154.9 tok/s Qwen2.5-1.5B, 149.8 tok/s Qwen3.5-2B |
 | `tests/test_speculative.py` | **PASS** — lossless greedy speculative vs baseline (`exact_eq=True`), 272.5 / 215.7 / 83.9 tok/s across 3 models |
 | `examples/serve_gguf.py` | **PASS** — `/v1/models` and `/v1/chat/completions` (`stream=false` and `stream=true` SSE) smoke test |
-| `examples/check_yolo_ops.py` | **all ok** — `conv2d` (`3×3`, `1×1`, depthwise), `maxpool2d`, `upsample2d`, `concat_ch` |
+| `examples/check_yolo_ops.py` | **all ok** — eager `2.89e-07`, compiled NHWC FP16 `1.58e-03`; YOLOv8n (`640×640`) `5.58 ms` e2e (`179.2 FPS`) / `3.04 ms` core (`329.4 FPS`) |
+| `examples/eval_lora.py` | **PASS** — `GGUFModel.from_hf` vs `Qwen` exact parity; Frostvale `challenge.jsonl` (`base` 0.0% → `adapter_owl` 94.9% → `adapter_owl_v3` 100.0% in 11.4 s); `--grammar json` 100% parse on `val.jsonl` (`44.1 tok/s`) |
 
 ## Environment variables
 
@@ -585,8 +600,6 @@ docs/            RDNA1 hardware and Vulkan research notes
   fit in 8 GB.
 - The C++ `owl_transformer` tool still attaches LoRA to one linear layer; the
   Qwen path (Python) puts adapters on every projection.
-- Qwen generation has no KV cache (each new token re-runs the sequence), so
-  sampling replies is slow; it is only used for spot checks.
 - Upload/download still use separate fence-waited submissions rather than
   explicit cross-submission barriers.
 

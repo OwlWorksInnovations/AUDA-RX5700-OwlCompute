@@ -1,0 +1,31 @@
+#version 450
+
+// Split QKV [T, hq + 2*hkv] FP32 into Q [T, hq], K [T, hkv], V [T, hkv] FP32.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(std430, binding = 1) writeonly buffer Q { float q[]; };
+layout(std430, binding = 2) writeonly buffer K { float k[]; };
+layout(std430, binding = 3) writeonly buffer V { float v[]; };
+
+layout(push_constant) uniform Push {
+    int T;
+    int hq;
+    int hkv;
+} pc;
+
+void main() {
+    const int nqkv = pc.hq + 2 * pc.hkv;
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.T * nqkv) return;
+    const int t = idx / nqkv;
+    const int col = idx - t * nqkv;
+    const float val = qkv[idx];
+    if (col < pc.hq) {
+        q[t * pc.hq + col] = val;
+    } else if (col < pc.hq + pc.hkv) {
+        k[t * pc.hkv + (col - pc.hq)] = val;
+    } else {
+        v[t * pc.hkv + (col - pc.hq - pc.hkv)] = val;
+    }
+}

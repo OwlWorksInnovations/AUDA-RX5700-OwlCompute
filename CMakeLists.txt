@@ -58,6 +58,9 @@ set(OWL_SHADERS
   matmul_f16p128_lora
   matmul_f16p_wide
   embedding_f16
+  embedding_f16_slot
+  split_qkv_f32
+  silu_gu_f32
   matmul_reg32
   matmul_reg64
   matmul_reg128

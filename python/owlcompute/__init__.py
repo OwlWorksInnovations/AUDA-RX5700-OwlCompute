@@ -706,6 +706,8 @@ _lib.owl_qlayer_destroy.argtypes = [_V]
 _lib.owl_qlayer_destroy.restype = None
 _lib.owl_qlayer_forward.argtypes = [_V, _V, _V, ctypes.POINTER(ctypes.c_int), _I]
 _lib.owl_qlayer_forward.restype = _V
+_lib.owl_qlayer_forward_kv.argtypes = [_V, _V, _V, _V, _I]
+_lib.owl_qlayer_forward_kv.restype = _V
 _lib.owl_qlayer_backward.argtypes = [_V, _V, _V, _V, ctypes.POINTER(ctypes.c_int), _I,
                                      ctypes.POINTER(ctypes.c_void_p)]
 _lib.owl_qlayer_backward.restype = _I
@@ -783,6 +785,12 @@ class QwenLayer:
         ptr = _check_handle(_lib.owl_qlayer_forward(self._ptr, h._ptr, layout.tensor._ptr,
                                                     layout.offsets, level),
                             "qlayer_forward")
+        return Tensor._from_ptr(ptr, h._ctx, h.shape, np.float32, False)
+
+    def forward_kv(self, h: Tensor, k_cache: Tensor, v_cache: Tensor, pos0: int) -> Tensor:
+        """KV-cached forward for h [T, hidden] writing caches at row pos0."""
+        ptr = _check_handle(_lib.owl_qlayer_forward_kv(
+            self._ptr, h._ptr, k_cache._ptr, v_cache._ptr, int(pos0)), "qlayer_forward_kv")
         return Tensor._from_ptr(ptr, h._ctx, h.shape, np.float32, False)
 
     def backward(self, h: Tensor, dh: Tensor, layout: RowLayout,
@@ -988,6 +996,9 @@ _lib.owl_gguf_runner_set_lora.argtypes = [
 _lib.owl_gguf_runner_set_lora.restype = ctypes.c_int
 _lib.owl_gguf_decode_greedy.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 _lib.owl_gguf_decode_greedy.restype = ctypes.c_int
+_lib.owl_gguf_decode_logits.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                        ctypes.POINTER(ctypes.c_float)]
+_lib.owl_gguf_decode_logits.restype = ctypes.c_int
 _lib.owl_gguf_decode_greedy_batch.argtypes = [
     ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
 ]
@@ -1038,6 +1049,13 @@ class GGUFRunner:
         if nxt < 0:
             raise OwlError(_last_error() or "gguf_decode_greedy failed")
         return int(nxt)
+
+    def decode_logits(self, token_id: int, pos0: int, vocab: int) -> np.ndarray:
+        out = np.empty((int(vocab),), dtype=np.float32)
+        _check_rc(_lib.owl_gguf_decode_logits(
+            self._ptr, int(token_id), int(pos0), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        ), "gguf_decode_logits")
+        return out
 
     def decode_greedy_batch(self, first_token_id: int, pos0: int, n_tokens: int) -> list[int]:
         out = (ctypes.c_int * n_tokens)()

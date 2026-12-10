@@ -60,6 +60,9 @@ class QwenLayer {
   //   3 everything backward needs (adds n, qkv, attention, h_mid, n2: no
   //     recompute but silu).
   Tensor forward(const Tensor& h, const RowLayout& lay, int store);
+  // KV-cached inference pass using the already-loaded base weights and LoRA adapters.
+  // h [T, hidden] fp32; kc, vc [max_seq, kv_heads*hd] fp16 KV cache written at pos0.
+  Tensor forward_kv(const Tensor& h, const Tensor& kc, const Tensor& vc, int pos0) const;
   Tensor backward(const Tensor& h, const Tensor& dh_out, const RowLayout& lay, bool need_dx);
   void drop() { stored_ = Acts(); }
   bool stored() const { return stored_.ax_d.valid(); }

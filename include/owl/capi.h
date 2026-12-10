@@ -123,6 +123,8 @@ OWL_API void owl_qlayer_destroy(OwlQwenLayer* layer);
 // store: activations kept for backward (owl::QwenLayer::forward levels 0-3).
 OWL_API OwlTensor* owl_qlayer_forward(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* layout,
                                       const int* offsets, int store);
+OWL_API OwlTensor* owl_qlayer_forward_kv(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* k_cache,
+                                         OwlTensor* v_cache, int pos0);
 // Accumulates the LoRA gradients into the parameters; *dx receives d(input)
 // when need_dx (else NULL). Returns 0 on success.
 OWL_API int owl_qlayer_backward(OwlQwenLayer* layer, OwlTensor* h, OwlTensor* dh_out,
@@ -174,6 +176,8 @@ OWL_API int owl_gguf_runner_set_lora(OwlGGUFRunner* r, int layer_idx, int slot, 
                                      OwlTensor* lora_b, float scale);
 // Runs 1 greedy decode step for token_id at pos0; returns next token id (>=0) or -1 on error.
 OWL_API int owl_gguf_decode_greedy(OwlGGUFRunner* r, int token_id, int pos0);
+// Runs 1 decode step for token_id at pos0 and writes logits[vocab] to out_logits. Returns 0 on success.
+OWL_API int owl_gguf_decode_logits(OwlGGUFRunner* r, int token_id, int pos0, float* out_logits);
 // Runs n_tokens GPU-chained greedy decode steps (zero CPU-GPU sync between tokens!).
 // Writes n_tokens generated token ids to out_ids[0..n_tokens-1]. Returns 0 on success, -1 on error.
 OWL_API int owl_gguf_decode_greedy_batch(OwlGGUFRunner* r, int first_token_id, int pos0,

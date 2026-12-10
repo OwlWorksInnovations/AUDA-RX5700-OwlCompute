@@ -23,6 +23,8 @@ from pathlib import Path
 import numpy as np
 
 import owlcompute as owl
+from owlcompute.eval_lora import evaluate_rows, format_report, infer_fields, load_jsonl
+from owlcompute.grammar import GrammarConstraint, load_grammar
 from owlcompute.qwen import Qwen, count_targets, plan_packs
 
 DATA = Path(__file__).resolve().parents[2] / "vulkan-voxel-skyrimlike/tools/dialogue_data/out"
@@ -95,6 +97,16 @@ def main():
                     help="sequences run together as one padded batch (1 = one at a time)")
     ap.add_argument("--keep-mb", type=float, default=2600.0,
                     help="activation memory (MiB) for layers that skip the checkpoint recompute")
+    ap.add_argument("--eval-data", type=Path, default=None,
+                    help="optional JSONL eval set evaluated at the end of each epoch (KV cache)")
+    ap.add_argument("--eval-fields", default="",
+                    help="comma-separated JSON fields to score for --eval-data")
+    ap.add_argument("--eval-grammar", default=None,
+                    help="optional .gbnf path or 'json' during --eval-data generation")
+    ap.add_argument("--eval-max-tokens", type=int, default=96)
+    ap.add_argument("--eval-limit", type=int, default=0)
+    ap.add_argument("--select-by", default="auto", choices=["auto", "accuracy", "loss"],
+                    help="checkpoint selection criterion (default: accuracy when --eval-data is set, else loss)")
     a = ap.parse_args()
 
     from transformers import AutoTokenizer
@@ -132,8 +144,36 @@ def main():
         prog = (s - warmup) / max(1, total_steps - warmup)
         return a.lr * max(0.0, 0.5 * (1.0 + math.cos(math.pi * prog)))
 
+    eval_rows_data = load_jsonl(a.eval_data) if a.eval_data else []
+    if a.eval_limit > 0:
+        eval_rows_data = eval_rows_data[:a.eval_limit]
+    eval_fields = (
+        [f.strip() for f in a.eval_fields.split(",") if f.strip()]
+        if a.eval_fields else (infer_fields(eval_rows_data) if eval_rows_data else [])
+    )
+    select_by = ("accuracy" if eval_rows_data else "loss") if a.select_by == "auto" else a.select_by
+    eval_stops = [x for x in (tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>"))
+                  if isinstance(x, int) and x >= 0]
+    eval_grammar = load_grammar(a.eval_grammar) if a.eval_grammar else None
+    eval_constraint = (
+        GrammarConstraint(eval_grammar, tok, model.cfg.vocab, eval_stops)
+        if eval_grammar is not None else None
+    )
+
+    def run_epoch_eval(tag: str):
+        sel = (lambda lg, out_ids: eval_constraint.select_token(lg, out_ids)) if eval_constraint else None
+        rep = evaluate_rows(
+            lambda pids: model.generate_kv(pids, a.eval_max_tokens, stop=eval_stops, select_token=sel),
+            tok, eval_rows_data, eval_fields, constraint=eval_constraint,
+        )
+        print(format_report(rep, title=f"eval {tag}"), flush=True)
+        return rep
+
     t0 = time.time()
     best = before
+    best_acc = -1.0
+    if eval_rows_data:
+        best_acc = run_epoch_eval("before").mean_field_accuracy
     step = 0
     tokens = 0
     for ep in range(a.epochs):
@@ -176,11 +216,18 @@ def main():
                 break
         vl = val_loss(model, val, a.pack)
         print(f"val loss after epoch {ep + 1}: {vl:.4f}  ({time.time() - t0:.0f}s)", flush=True)
+        ep_acc = None
+        if eval_rows_data:
+            ep_acc = run_epoch_eval(f"epoch {ep + 1}").mean_field_accuracy
+        save_now = (ep_acc is not None and ep_acc > best_acc) if select_by == "accuracy" else (vl < best)
         if vl < best:
             best = vl
+        if ep_acc is not None and ep_acc > best_acc:
+            best_acc = ep_acc
+        if save_now:
             model.save_lora(a.out)
             tok.save_pretrained(str(a.out))
-            print("  saved (best so far)", flush=True)
+            print(f"  saved (best {select_by} so far)", flush=True)
         if a.max_steps and step >= a.max_steps:
             break
     if challenge:
