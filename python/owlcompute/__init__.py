@@ -1194,3 +1194,123 @@ class Qwen35Runner:
         if getattr(self, "_ptr", None):
             _lib.owl_qwen35_runner_destroy(self._ptr)
             self._ptr = None
+
+
+_lib.owl_vision_runner_create.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                          ctypes.c_int, ctypes.c_int]
+_lib.owl_vision_runner_create.restype = ctypes.c_void_p
+_lib.owl_vision_runner_destroy.argtypes = [ctypes.c_void_p]
+_lib.owl_vision_runner_destroy.restype = None
+_lib.owl_vision_runner_alloc_buf.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                             ctypes.c_int]
+_lib.owl_vision_runner_alloc_buf.restype = ctypes.c_int
+_lib.owl_vision_runner_add_conv2d.argtypes = [
+    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+]
+_lib.owl_vision_runner_add_conv2d.restype = ctypes.c_int
+_lib.owl_vision_runner_add_maxpool2d.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 12
+_lib.owl_vision_runner_add_maxpool2d.restype = ctypes.c_int
+_lib.owl_vision_runner_add_upsample2d.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 10
+_lib.owl_vision_runner_add_upsample2d.restype = ctypes.c_int
+_lib.owl_vision_runner_add_copy_slice.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 9
+_lib.owl_vision_runner_add_copy_slice.restype = ctypes.c_int
+_lib.owl_vision_runner_add_add.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 13
+_lib.owl_vision_runner_add_add.restype = ctypes.c_int
+_lib.owl_vision_runner_add_output.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 7
+_lib.owl_vision_runner_add_output.restype = ctypes.c_int
+_lib.owl_vision_runner_run.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+_lib.owl_vision_runner_run.restype = ctypes.c_int
+
+
+class VisionRunner:
+    """Compiled NHWC FP16 vision/YOLO graph runner (single-flush execution on RX 5700)."""
+
+    def __init__(self, ctx: Context, in_c: int, in_h: int, in_w: int, total_out_floats: int):
+        self._ctx = ctx
+        self._in_c = int(in_c)
+        self._in_h = int(in_h)
+        self._in_w = int(in_w)
+        self._total_out = int(total_out_floats)
+        self._ptr = _check_handle(_lib.owl_vision_runner_create(
+            ctx._ptr, self._in_c, self._in_h, self._in_w, self._total_out,
+        ), "vision_runner_create")
+
+    def alloc_buf(self, h: int, w: int, c_stride: int) -> int:
+        idx = int(_lib.owl_vision_runner_alloc_buf(self._ptr, int(h), int(w), int(c_stride)))
+        if idx < 0:
+            raise OwlError(_last_error() or "vision_runner_alloc_buf failed")
+        return idx
+
+    def add_conv2d(self, in_buf: int, in_off: int, in_stride: int, out_buf: int, out_off: int,
+                   out_stride: int, skip_buf: int, skip_off: int, skip_stride: int, h: int, w: int,
+                   c_in: int, c_out: int, kh: int, kw: int, stride: int, pad: int, groups: int,
+                   act: int, w_np: np.ndarray, b_np: Optional[np.ndarray]) -> None:
+        w_arr = np.ascontiguousarray(w_np, dtype=np.float32)
+        b_arr = np.ascontiguousarray(b_np, dtype=np.float32) if b_np is not None else None
+        _check_rc(_lib.owl_vision_runner_add_conv2d(
+            self._ptr, int(in_buf), int(in_off), int(in_stride),
+            int(out_buf), int(out_off), int(out_stride),
+            int(skip_buf), int(skip_off), int(skip_stride),
+            int(h), int(w), int(c_in), int(c_out), int(kh), int(kw), int(stride), int(pad),
+            int(groups), int(act),
+            w_arr.ctypes.data_as(ctypes.c_void_p),
+            b_arr.ctypes.data_as(ctypes.c_void_p) if b_arr is not None else None,
+        ), "vision_runner_add_conv2d")
+
+    def add_maxpool2d(self, in_buf: int, in_off: int, in_stride: int, out_buf: int, out_off: int,
+                      out_stride: int, h: int, w: int, c: int, k: int, stride: int, pad: int) -> None:
+        _check_rc(_lib.owl_vision_runner_add_maxpool2d(
+            self._ptr, int(in_buf), int(in_off), int(in_stride),
+            int(out_buf), int(out_off), int(out_stride),
+            int(h), int(w), int(c), int(k), int(stride), int(pad),
+        ), "vision_runner_add_maxpool2d")
+
+    def add_upsample2d(self, in_buf: int, in_off: int, in_stride: int, out_buf: int, out_off: int,
+                       out_stride: int, h: int, w: int, c: int, scale: int) -> None:
+        _check_rc(_lib.owl_vision_runner_add_upsample2d(
+            self._ptr, int(in_buf), int(in_off), int(in_stride),
+            int(out_buf), int(out_off), int(out_stride),
+            int(h), int(w), int(c), int(scale),
+        ), "vision_runner_add_upsample2d")
+
+    def add_copy_slice(self, in_buf: int, in_off: int, in_stride: int, out_buf: int, out_off: int,
+                       out_stride: int, h: int, w: int, c: int) -> None:
+        _check_rc(_lib.owl_vision_runner_add_copy_slice(
+            self._ptr, int(in_buf), int(in_off), int(in_stride),
+            int(out_buf), int(out_off), int(out_stride),
+            int(h), int(w), int(c),
+        ), "vision_runner_add_copy_slice")
+
+    def add_add(self, a_buf: int, a_off: int, a_stride: int, b_buf: int, b_off: int, b_stride: int,
+                out_buf: int, out_off: int, out_stride: int, h: int, w: int, c: int) -> None:
+        _check_rc(_lib.owl_vision_runner_add_add(
+            self._ptr, int(a_buf), int(a_off), int(a_stride),
+            int(b_buf), int(b_off), int(b_stride),
+            int(out_buf), int(out_off), int(out_stride),
+            int(h), int(w), int(c),
+        ), "vision_runner_add_add")
+
+    def add_output(self, in_buf: int, in_off: int, in_stride: int, h: int, w: int, c: int,
+                   dst_offset: int) -> None:
+        _check_rc(_lib.owl_vision_runner_add_output(
+            self._ptr, int(in_buf), int(in_off), int(in_stride),
+            int(h), int(w), int(c), int(dst_offset),
+        ), "vision_runner_add_output")
+
+    def run(self, in_nchw: Optional[np.ndarray], out_flat: Optional[np.ndarray]) -> None:
+        in_ptr = None
+        if in_nchw is not None:
+            in_arr = np.ascontiguousarray(in_nchw, dtype=np.float32)
+            in_ptr = in_arr.ctypes.data_as(ctypes.c_void_p)
+        out_ptr = None
+        if out_flat is not None:
+            out_ptr = out_flat.ctypes.data_as(ctypes.c_void_p)
+        _check_rc(_lib.owl_vision_runner_run(self._ptr, in_ptr, out_ptr), "vision_runner_run")
+
+    def __del__(self) -> None:
+        if getattr(self, "_ptr", None):
+            _lib.owl_vision_runner_destroy(self._ptr)
+            self._ptr = None

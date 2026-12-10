@@ -1898,3 +1898,473 @@ int owl_qwen35_verify_batch(OwlQwen35Runner* r, const int* token_ids, int K, int
     return -1;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Compiled NHWC FP16 Vision/YOLO Graph Runner
+// ---------------------------------------------------------------------------
+
+struct OwlVisionRunner {
+  struct Op {
+    std::string shader;
+    std::vector<std::shared_ptr<owl::Buffer>> owned_bufs;  // W, optional Bias
+    std::vector<const owl::Buffer*> bindings;
+    std::uint8_t pc[96]{};
+    std::uint32_t pc_size = 0;
+    std::uint32_t gx = 1, gy = 1, gz = 1;
+    std::uint32_t write_mask = 0;
+  };
+  struct OutputSpec {
+    const owl::Buffer* src = nullptr;
+    int hw = 0, c = 0, in_off = 0, in_stride = 0, dst_offset = 0;
+  };
+
+  std::shared_ptr<owl::Context> ctx;
+  int in_c = 0, in_h = 0, in_w = 0, in_c_pad = 0, total_out = 0;
+  std::shared_ptr<owl::Buffer> in_host_buf;
+  std::shared_ptr<owl::Buffer> out_host_buf;
+  std::vector<std::shared_ptr<owl::Buffer>> bufs;
+  std::vector<Op> ops;
+  std::vector<OutputSpec> outputs;
+};
+
+namespace {
+
+inline std::uint16_t vision_f32_to_f16(float value) {
+  std::uint32_t f = 0;
+  std::memcpy(&f, &value, sizeof(f));
+  const std::uint32_t sign = (f >> 16) & 0x8000u;
+  const std::uint32_t rest = f & 0x7FFFFFFFu;
+  if (rest >= 0x7F800000u) {
+    if (rest > 0x7F800000u) return static_cast<std::uint16_t>(sign | 0x7E00u);
+    return static_cast<std::uint16_t>(sign | 0x7C00u);
+  }
+  if (rest < 0x33000000u) return static_cast<std::uint16_t>(sign);
+  if (rest < 0x38800000u) {
+    const std::uint32_t mant = 0x00800000u | (rest & 0x007FFFFFu);
+    const std::uint32_t shift = 126u - (rest >> 23);
+    const std::uint32_t sub = mant >> shift;
+    const std::uint32_t rem = mant & ((1u << shift) - 1u);
+    const std::uint32_t half = 1u << (shift - 1u);
+    const std::uint32_t round_up = (rem > half || (rem == half && (sub & 1u))) ? 1u : 0u;
+    return static_cast<std::uint16_t>(sign | (sub + round_up));
+  }
+  const std::uint32_t rounded = rest + 0x00000FFFu + ((rest >> 13) & 1u);
+  if (rounded >= 0x47800000u) return static_cast<std::uint16_t>(sign | 0x7C00u);
+  return static_cast<std::uint16_t>(sign | ((rounded - 0x38000000u) >> 13));
+}
+
+inline int align_up_int(int v, int a) { return ((v + a - 1) / a) * a; }
+inline std::uint32_t div_ceil_u32(int v, int d) {
+  return static_cast<std::uint32_t>((v + d - 1) / d);
+}
+
+bool valid_vision_buf(const OwlVisionRunner* r, int idx) {
+  return r && idx >= 0 && static_cast<std::size_t>(idx) < r->bufs.size() && r->bufs[idx];
+}
+
+template <typename PushT>
+void set_op_pc(OwlVisionRunner::Op& op, const PushT& pc) {
+  static_assert(sizeof(PushT) <= sizeof(op.pc), "push constant overflow");
+  std::memcpy(op.pc, &pc, sizeof(PushT));
+  op.pc_size = static_cast<std::uint32_t>(sizeof(PushT));
+}
+
+}  // namespace
+
+OwlVisionRunner* owl_vision_runner_create(OwlContext* ctx, int in_c, int in_h, int in_w,
+                                          int total_out_floats) {
+  if (!ctx || in_c <= 0 || in_h <= 0 || in_w <= 0 || total_out_floats <= 0) {
+    set_error("invalid owl_vision_runner_create arguments");
+    return nullptr;
+  }
+  try {
+    g_error.clear();
+    auto* r = new OwlVisionRunner();
+    r->ctx = ctx->ctx;
+    r->in_c = in_c;
+    r->in_h = in_h;
+    r->in_w = in_w;
+    r->in_c_pad = align_up_int(in_c, 16);
+    r->total_out = total_out_floats;
+
+    const std::size_t in_bytes =
+        static_cast<std::size_t>(in_c) * static_cast<std::size_t>(in_h) *
+        static_cast<std::size_t>(in_w) * sizeof(float);
+    const std::size_t out_bytes =
+        static_cast<std::size_t>(total_out_floats) * sizeof(float);
+    r->in_host_buf = r->ctx->create_buffer(in_bytes, false);
+    r->out_host_buf = r->ctx->create_buffer(out_bytes, false);
+
+    const std::size_t dev_in_elems =
+        static_cast<std::size_t>(in_h) * static_cast<std::size_t>(in_w) *
+        static_cast<std::size_t>(r->in_c_pad);
+    auto buf0 = r->ctx->create_buffer(dev_in_elems * sizeof(std::uint16_t), true);
+    r->bufs.push_back(std::move(buf0));
+    return r;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return nullptr;
+  }
+}
+
+void owl_vision_runner_destroy(OwlVisionRunner* r) { delete r; }
+
+int owl_vision_runner_alloc_buf(OwlVisionRunner* r, int h, int w, int c_stride) {
+  if (!r || h <= 0 || w <= 0 || c_stride <= 0 || (c_stride % 8) != 0) {
+    set_error("invalid owl_vision_runner_alloc_buf arguments");
+    return -1;
+  }
+  try {
+    const std::size_t elems = static_cast<std::size_t>(h) * static_cast<std::size_t>(w) *
+                              static_cast<std::size_t>(c_stride);
+    auto buf = r->ctx->create_buffer(elems * sizeof(std::uint16_t), true);
+    const int n_words = static_cast<int>((elems * sizeof(std::uint16_t) + 3) / 4);
+    struct {
+      int n;
+    } zpc{n_words};
+    r->ctx->dispatch("zero", {buf.get()}, &zpc, sizeof(zpc), div_ceil_u32(n_words, 256), 1u, 1u,
+                     1u);
+    r->ctx->submit();
+    const int id = static_cast<int>(r->bufs.size());
+    r->bufs.push_back(std::move(buf));
+    return id;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_vision_runner_add_conv2d(
+    OwlVisionRunner* r, int in_buf, int in_off, int in_stride, int out_buf, int out_off,
+    int out_stride, int skip_buf, int skip_off, int skip_stride, int h, int w, int c_in, int c_out,
+    int kh, int kw, int stride, int pad, int groups, int act, const float* w_f32,
+    const float* bias_f32) {
+  if (!valid_vision_buf(r, in_buf) || !valid_vision_buf(r, out_buf) || !w_f32 || h <= 0 ||
+      w <= 0 || c_in <= 0 || c_out <= 0 || kh <= 0 || kw <= 0 || stride <= 0 || pad < 0) {
+    set_error("invalid owl_vision_runner_add_conv2d arguments");
+    return -1;
+  }
+  if ((in_off & 7) != 0 || (in_stride & 7) != 0 || (out_off & 7) != 0 || (out_stride & 7) != 0) {
+    set_error("owl_vision_runner_add_conv2d requires 8-channel-aligned offsets/strides");
+    return -1;
+  }
+  if (skip_buf >= 0 && (!valid_vision_buf(r, skip_buf) || (skip_off & 7) != 0 ||
+                        (skip_stride & 7) != 0)) {
+    set_error("invalid skip buffer in owl_vision_runner_add_conv2d");
+    return -1;
+  }
+  try {
+    const int h_out = (h + 2 * pad - kh) / stride + 1;
+    const int w_out = (w + 2 * pad - kw) / stride + 1;
+    const int hw_out = h_out * w_out;
+    const int has_bias = bias_f32 != nullptr ? 1 : 0;
+    const int act_skip = (act & 3) | (skip_buf >= 0 ? 4 : 0);
+
+    if (groups == c_in && c_out == c_in) {
+      const int c_pad = align_up_int(c_out, 8);
+      std::vector<std::uint16_t> w_pack(
+          static_cast<std::size_t>(kh) * static_cast<std::size_t>(kw) *
+          static_cast<std::size_t>(c_pad),
+          0);
+      for (int ky = 0; ky < kh; ++ky) {
+        for (int kx = 0; kx < kw; ++kx) {
+          for (int c = 0; c < c_out; ++c) {
+            const float val = w_f32[((c * kh + ky) * kw) + kx];
+            w_pack[((ky * kw + kx) * c_pad) + c] = vision_f32_to_f16(val);
+          }
+        }
+      }
+      auto w_dev = r->ctx->create_buffer(w_pack.size() * sizeof(std::uint16_t), true);
+      r->ctx->upload(*w_dev, w_pack.data(), w_pack.size() * sizeof(std::uint16_t));
+
+      std::shared_ptr<owl::Buffer> b_dev;
+      if (has_bias) {
+        std::vector<float> b_pad(static_cast<std::size_t>(c_pad), 0.0f);
+        std::memcpy(b_pad.data(), bias_f32, static_cast<std::size_t>(c_out) * sizeof(float));
+        b_dev = r->ctx->create_buffer(b_pad.size() * sizeof(float), true);
+        r->ctx->upload(*b_dev, b_pad.data(), b_pad.size() * sizeof(float));
+      }
+
+      OwlVisionRunner::Op op;
+      op.shader = "dwconv2d_nhwc_f16";
+      const owl::Buffer* in_ptr = r->bufs[in_buf].get();
+      const owl::Buffer* w_ptr = w_dev.get();
+      const owl::Buffer* out_ptr = r->bufs[out_buf].get();
+      const owl::Buffer* b_ptr = b_dev ? b_dev.get() : w_ptr;
+      const owl::Buffer* sk_ptr = (skip_buf >= 0) ? r->bufs[skip_buf].get() : w_ptr;
+      op.owned_bufs.push_back(std::move(w_dev));
+      if (b_dev) op.owned_bufs.push_back(std::move(b_dev));
+      op.bindings = {in_ptr, w_ptr, out_ptr, b_ptr, sk_ptr};
+      struct {
+        int H, W, H_out, W_out, HW_out, C, C_pad, KH, KW, stride, pad;
+        int in_off, in_stride, out_off, out_stride, skip_off, skip_stride, has_bias, act_skip;
+      } pc{h, w, h_out, w_out, hw_out, c_out, c_pad, kh, kw, stride, pad, in_off, in_stride,
+           out_off, out_stride, skip_buf >= 0 ? skip_off : 0, skip_buf >= 0 ? skip_stride : 0,
+           has_bias, act_skip};
+      set_op_pc(op, pc);
+      op.gx = div_ceil_u32(hw_out * ((c_out + 3) / 4), 256);
+      op.write_mask = 1u << 2;
+      r->ops.push_back(std::move(op));
+      return 0;
+    }
+
+    if (groups != 1) {
+      set_error("owl_vision_runner_add_conv2d only supports groups==1 or depthwise");
+      return -1;
+    }
+
+    const bool is_1x1 = (kh == 1 && kw == 1 && stride == 1 && pad == 0);
+    int bm = 64, bn = 64;
+    const char* variant = nullptr;
+    if (hw_out < 1600) {
+      bm = 32;
+      bn = 32;
+      variant = is_1x1 ? "conv1x1_nhwc_32x32" : "conv2d_nhwc_32x32";
+    } else if (c_out >= 64 && (c_out % 64) == 0) {
+      bm = 64;
+      bn = 64;
+      variant = is_1x1 ? "conv1x1_nhwc_64x64" : "conv2d_nhwc_64x64";
+    } else {
+      bm = 64;
+      bn = 32;
+      variant = is_1x1 ? "conv1x1_nhwc_64x32" : "conv2d_nhwc_64x32";
+    }
+
+    const int c_in_pad = align_up_int(c_in, 16);
+    if (in_off + c_in_pad > in_stride) {
+      set_error("owl_vision_runner_add_conv2d: in_off + align16(c_in) exceeds in_stride");
+      return -1;
+    }
+    const int ci_blocks = c_in_pad / 16;
+    const int c_out_pad = align_up_int(c_out, bn);
+    const int ns = kh * kw * ci_blocks;
+    std::vector<std::uint16_t> w_pack(
+        static_cast<std::size_t>(ns) * static_cast<std::size_t>(c_out_pad) * 16u, 0);
+    for (int ky = 0; ky < kh; ++ky) {
+      for (int kx = 0; kx < kw; ++kx) {
+        for (int cb = 0; cb < ci_blocks; ++cb) {
+          const int s = ((ky * kw + kx) * ci_blocks) + cb;
+          const std::size_t slice_base =
+              static_cast<std::size_t>(s) * static_cast<std::size_t>(c_out_pad) * 16u;
+          for (int co = 0; co < c_out; ++co) {
+            const std::size_t dst_base = slice_base + static_cast<std::size_t>(co) * 16u;
+            for (int kk = 0; kk < 16; ++kk) {
+              const int ci = cb * 16 + kk;
+              if (ci < c_in) {
+                const float val = w_f32[(((co * c_in + ci) * kh + ky) * kw) + kx];
+                w_pack[dst_base + static_cast<std::size_t>(kk)] = vision_f32_to_f16(val);
+              }
+            }
+          }
+        }
+      }
+    }
+    auto w_dev = r->ctx->create_buffer(w_pack.size() * sizeof(std::uint16_t), true);
+    r->ctx->upload(*w_dev, w_pack.data(), w_pack.size() * sizeof(std::uint16_t));
+
+    std::shared_ptr<owl::Buffer> b_dev;
+    if (has_bias) {
+      std::vector<float> b_pad(static_cast<std::size_t>(c_out_pad), 0.0f);
+      std::memcpy(b_pad.data(), bias_f32, static_cast<std::size_t>(c_out) * sizeof(float));
+      b_dev = r->ctx->create_buffer(b_pad.size() * sizeof(float), true);
+      r->ctx->upload(*b_dev, b_pad.data(), b_pad.size() * sizeof(float));
+    }
+
+    OwlVisionRunner::Op op;
+    op.shader = variant;
+    const owl::Buffer* in_ptr = r->bufs[in_buf].get();
+    const owl::Buffer* w_ptr = w_dev.get();
+    const owl::Buffer* out_ptr = r->bufs[out_buf].get();
+    const owl::Buffer* b_ptr = b_dev ? b_dev.get() : w_ptr;
+    const owl::Buffer* sk_ptr = (skip_buf >= 0) ? r->bufs[skip_buf].get() : w_ptr;
+    op.owned_bufs.push_back(std::move(w_dev));
+    if (b_dev) op.owned_bufs.push_back(std::move(b_dev));
+    op.bindings = {in_ptr, w_ptr, out_ptr, b_ptr, sk_ptr};
+    struct {
+      int H, W, H_out, W_out, HW_out, C_in_pad, C_out, C_out_pad, KH, KW, stride, pad;
+      int in_off, in_stride, out_off, out_stride, skip_off, skip_stride, has_bias, act_skip;
+    } pc{h, w, h_out, w_out, hw_out, c_in_pad, c_out, c_out_pad, kh, kw, stride, pad, in_off,
+         in_stride, out_off, out_stride, skip_buf >= 0 ? skip_off : 0,
+         skip_buf >= 0 ? skip_stride : 0, has_bias, act_skip};
+    set_op_pc(op, pc);
+    op.gx = static_cast<std::uint32_t>(c_out_pad / bn);
+    op.gy = div_ceil_u32(hw_out, bm);
+    op.write_mask = 1u << 2;
+    r->ops.push_back(std::move(op));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_vision_runner_add_maxpool2d(OwlVisionRunner* r, int in_buf, int in_off, int in_stride,
+                                    int out_buf, int out_off, int out_stride, int h, int w, int c,
+                                    int k, int stride, int pad) {
+  if (!valid_vision_buf(r, in_buf) || !valid_vision_buf(r, out_buf) || h <= 0 || w <= 0 ||
+      c <= 0 || k <= 0 || stride <= 0) {
+    set_error("invalid owl_vision_runner_add_maxpool2d arguments");
+    return -1;
+  }
+  try {
+    const int h_out = (h + 2 * pad - k) / stride + 1;
+    const int w_out = (w + 2 * pad - k) / stride + 1;
+    OwlVisionRunner::Op op;
+    op.shader = "maxpool2d_nhwc_f16";
+    op.bindings = {r->bufs[in_buf].get(), r->bufs[out_buf].get()};
+    struct {
+      int H, W, H_out, W_out, C, K, stride, pad, in_off, in_stride, out_off, out_stride;
+    } pc{h, w, h_out, w_out, c, k, stride, pad, in_off, in_stride, out_off, out_stride};
+    set_op_pc(op, pc);
+    op.gx = div_ceil_u32(h_out * w_out * ((c + 3) / 4), 256);
+    op.write_mask = 1u << 1;
+    r->ops.push_back(std::move(op));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_vision_runner_add_upsample2d(OwlVisionRunner* r, int in_buf, int in_off, int in_stride,
+                                     int out_buf, int out_off, int out_stride, int h, int w,
+                                     int c, int scale) {
+  if (!valid_vision_buf(r, in_buf) || !valid_vision_buf(r, out_buf) || h <= 0 || w <= 0 ||
+      c <= 0 || scale <= 0) {
+    set_error("invalid owl_vision_runner_add_upsample2d arguments");
+    return -1;
+  }
+  try {
+    OwlVisionRunner::Op op;
+    op.shader = "upsample2d_nhwc_f16";
+    op.bindings = {r->bufs[in_buf].get(), r->bufs[out_buf].get()};
+    struct {
+      int H, W, C, scale, in_off, in_stride, out_off, out_stride;
+    } pc{h, w, c, scale, in_off, in_stride, out_off, out_stride};
+    set_op_pc(op, pc);
+    op.gx = div_ceil_u32((h * scale) * (w * scale) * ((c + 3) / 4), 256);
+    op.write_mask = 1u << 1;
+    r->ops.push_back(std::move(op));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_vision_runner_add_copy_slice(OwlVisionRunner* r, int in_buf, int in_off, int in_stride,
+                                     int out_buf, int out_off, int out_stride, int h, int w,
+                                     int c) {
+  if (!valid_vision_buf(r, in_buf) || !valid_vision_buf(r, out_buf) || h <= 0 || w <= 0 ||
+      c <= 0) {
+    set_error("invalid owl_vision_runner_add_copy_slice arguments");
+    return -1;
+  }
+  try {
+    OwlVisionRunner::Op op;
+    op.shader = "copy_slice_nhwc_f16";
+    op.bindings = {r->bufs[in_buf].get(), r->bufs[out_buf].get()};
+    struct {
+      int HW, C, in_off, in_stride, out_off, out_stride;
+    } pc{h * w, c, in_off, in_stride, out_off, out_stride};
+    set_op_pc(op, pc);
+    op.gx = div_ceil_u32(h * w * ((c + 3) / 4), 256);
+    op.write_mask = 1u << 1;
+    r->ops.push_back(std::move(op));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_vision_runner_add_add(OwlVisionRunner* r, int a_buf, int a_off, int a_stride, int b_buf,
+                              int b_off, int b_stride, int out_buf, int out_off, int out_stride,
+                              int h, int w, int c) {
+  if (!valid_vision_buf(r, a_buf) || !valid_vision_buf(r, b_buf) || !valid_vision_buf(r, out_buf) ||
+      h <= 0 || w <= 0 || c <= 0) {
+    set_error("invalid owl_vision_runner_add_add arguments");
+    return -1;
+  }
+  try {
+    OwlVisionRunner::Op op;
+    op.shader = "add_nhwc_f16";
+    op.bindings = {r->bufs[a_buf].get(), r->bufs[b_buf].get(), r->bufs[out_buf].get()};
+    struct {
+      int HW, C, a_off, a_stride, b_off, b_stride, out_off, out_stride;
+    } pc{h * w, c, a_off, a_stride, b_off, b_stride, out_off, out_stride};
+    set_op_pc(op, pc);
+    op.gx = div_ceil_u32(h * w * ((c + 3) / 4), 256);
+    op.write_mask = 1u << 2;
+    r->ops.push_back(std::move(op));
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
+int owl_vision_runner_add_output(OwlVisionRunner* r, int in_buf, int in_off, int in_stride, int h,
+                                 int w, int c, int dst_offset) {
+  if (!valid_vision_buf(r, in_buf) || h <= 0 || w <= 0 || c <= 0 || dst_offset < 0 ||
+      dst_offset + c * h * w > r->total_out) {
+    set_error("invalid owl_vision_runner_add_output arguments");
+    return -1;
+  }
+  OwlVisionRunner::OutputSpec spec;
+  spec.src = r->bufs[in_buf].get();
+  spec.hw = h * w;
+  spec.c = c;
+  spec.in_off = in_off;
+  spec.in_stride = in_stride;
+  spec.dst_offset = dst_offset;
+  r->outputs.push_back(spec);
+  return 0;
+}
+
+int owl_vision_runner_run(OwlVisionRunner* r, const float* in_nchw, float* out_flat) {
+  if (!r) {
+    set_error("null OwlVisionRunner");
+    return -1;
+  }
+  try {
+    if (in_nchw != nullptr) {
+      if (r->ctx->recording()) r->ctx->flush();
+      const std::size_t in_bytes =
+          static_cast<std::size_t>(r->in_c) * static_cast<std::size_t>(r->in_h) *
+          static_cast<std::size_t>(r->in_w) * sizeof(float);
+      std::memcpy(r->in_host_buf->mapped(), in_nchw, in_bytes);
+      struct {
+        int C, HW, C_pad;
+      } npc{r->in_c, r->in_h * r->in_w, r->in_c_pad};
+      r->ctx->dispatch("nchw_f32_to_nhwc_f16", {r->in_host_buf.get(), r->bufs[0].get()}, &npc,
+                       sizeof(npc), div_ceil_u32(r->in_h * r->in_w, 256), 1u, 1u, 1u << 1);
+    }
+
+    for (const auto& op : r->ops) {
+      r->ctx->dispatch(op.shader.c_str(), op.bindings, op.pc, op.pc_size, op.gx, op.gy, op.gz,
+                       op.write_mask);
+    }
+
+    if (out_flat != nullptr) {
+      for (const auto& out : r->outputs) {
+        struct {
+          int HW, C, in_off, in_stride, dst_offset;
+        } opc{out.hw, out.c, out.in_off, out.in_stride, out.dst_offset};
+        r->ctx->dispatch("nhwc_f16_to_nchw_f32", {out.src, r->out_host_buf.get()}, &opc, sizeof(opc),
+                         div_ceil_u32(out.c * out.hw, 256), 1u, 1u, 1u << 1);
+      }
+    }
+
+    r->ctx->flush();
+
+    if (out_flat != nullptr) {
+      const std::size_t out_bytes = static_cast<std::size_t>(r->total_out) * sizeof(float);
+      std::memcpy(out_flat, r->out_host_buf->mapped(), out_bytes);
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}

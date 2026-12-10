@@ -1,0 +1,26 @@
+#version 450
+
+// Convert NHWC FP16 [HW, in_stride] at in_off -> flat NCHW FP32 [C, HW] at dst_offset.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { uint x2[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int HW;
+    int C;
+    int in_off;
+    int in_stride;
+    int dst_offset;
+} pc;
+
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.C * pc.HW) return;
+
+    const int c = idx / pc.HW;
+    const int p = idx - c * pc.HW;
+    const int e = pc.in_off + p * pc.in_stride + c;
+    const vec2 h = unpackHalf2x16(x2[e >> 1]);
+    y[pc.dst_offset + idx] = ((e & 1) == 0) ? h.x : h.y;
+}

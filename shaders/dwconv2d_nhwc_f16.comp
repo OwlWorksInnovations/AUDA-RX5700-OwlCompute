@@ -1,0 +1,85 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Depthwise Conv2d on NHWC FP16 (batch=1), 4 channels per thread.
+// Layout X: [H, W, in_stride], W: [KH, KW, C_pad], Y: [H_out, W_out, out_stride],
+// Skip: [H_out, W_out, skip_stride] (4-channel uvec2 aligned).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { uvec2 x4[]; };
+layout(std430, binding = 1) readonly buffer W { uvec2 w4[]; };
+layout(std430, binding = 2) writeonly buffer Y { uvec2 y4[]; };
+layout(std430, binding = 3) readonly buffer Bias { vec4 bias4[]; };
+layout(std430, binding = 4) readonly buffer Skip { uvec2 skip4[]; };
+
+layout(push_constant) uniform Push {
+    int H;
+    int W;
+    int H_out;
+    int W_out;
+    int HW_out;
+    int C;
+    int C_pad;
+    int KH;
+    int KW;
+    int stride;
+    int pad;
+    int in_off;
+    int in_stride;
+    int out_off;
+    int out_stride;
+    int skip_off;
+    int skip_stride;
+    int has_bias;
+    int act_skip;
+} pc;
+
+void main() {
+    const int c4_cnt = (pc.C + 3) >> 2;
+    const int tid = int(gl_GlobalInvocationID.x);
+    if (tid >= pc.HW_out * c4_cnt) return;
+
+    const int row = tid / c4_cnt;
+    const int c4 = tid - row * c4_cnt;
+    const int oh = row / pc.W_out;
+    const int ow = row - oh * pc.W_out;
+    const int c_pad4 = pc.C_pad >> 2;
+    const int in_off4 = pc.in_off >> 2;
+    const int in_stride4 = pc.in_stride >> 2;
+    const int out_off4 = pc.out_off >> 2;
+    const int out_stride4 = pc.out_stride >> 2;
+
+    vec4 acc = vec4(0.0);
+    for (int kh = 0; kh < pc.KH; ++kh) {
+        const int ih = oh * pc.stride - pc.pad + kh;
+        if (ih < 0 || ih >= pc.H) continue;
+        for (int kw = 0; kw < pc.KW; ++kw) {
+            const int iw = ow * pc.stride - pc.pad + kw;
+            if (iw < 0 || iw >= pc.W) continue;
+            const uvec2 xv = x4[in_off4 + (ih * pc.W + iw) * in_stride4 + c4];
+            const uvec2 wv = w4[(kh * pc.KW + kw) * c_pad4 + c4];
+            const vec4 xf = vec4(unpackHalf2x16(xv.x), unpackHalf2x16(xv.y));
+            const vec4 wf = vec4(unpackHalf2x16(wv.x), unpackHalf2x16(wv.y));
+            acc += xf * wf;
+        }
+    }
+
+    if (pc.has_bias != 0) acc += bias4[c4];
+    const int act = pc.act_skip & 3;
+    if (act == 1) {
+        acc = acc / (vec4(1.0) + exp(-acc));
+    } else if (act == 2) {
+        acc = vec4(1.0) / (vec4(1.0) + exp(-acc));
+    }
+    if ((pc.act_skip & 4) != 0) {
+        const uvec2 sk = skip4[(pc.skip_off >> 2) + row * (pc.skip_stride >> 2) + c4];
+        acc += vec4(unpackHalf2x16(sk.x), unpackHalf2x16(sk.y));
+    }
+    const int c0 = c4 << 2;
+    if (c0 + 4 > pc.C) {
+        if (c0 + 1 >= pc.C) acc.y = 0.0;
+        if (c0 + 2 >= pc.C) acc.z = 0.0;
+        if (c0 + 3 >= pc.C) acc.w = 0.0;
+    }
+    y4[out_off4 + row * out_stride4 + c4] = uvec2(packHalf2x16(acc.xy), packHalf2x16(acc.zw));
+}

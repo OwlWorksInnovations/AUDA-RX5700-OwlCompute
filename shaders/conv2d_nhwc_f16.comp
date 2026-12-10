@@ -1,0 +1,314 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// NHWC FP16 implicit-GEMM Conv2d for AMD Radeon RX 5700 (RDNA1).
+// Computes Y[n, c] = act(conv(X, W)[n, c] + bias[c]) + skip[n, c]
+// in packed f16vec2 FMAs (v_pk_fmac_f16) with fp16 partials folded to fp32
+// every BK = 16 slice.
+//
+// Layouts:
+//   X:    [H, W, in_stride] FP16 (starting at in_off; in_off, in_stride % 8 == 0)
+//   W:    [KH * KW * (C_in_pad / 16), C_out_pad, 16] FP16
+//   Y:    [H_out, W_out, out_stride] FP16 (starting at out_off; out_off, out_stride % 8 == 0)
+//   Bias: [C_out_pad] FP32
+//   Skip: [H_out, W_out, skip_stride] FP16 (starting at skip_off; skip_off, skip_stride % 8 == 0)
+
+#ifndef BM
+#define BM 64
+#endif
+#ifndef BN
+#define BN 64
+#endif
+#ifndef K1X1
+#define K1X1 0
+#endif
+
+#if BM == 64 && BN == 64
+#define LX 16
+#define LY 8
+#define TM 8
+#define TN 4
+#define THREADS 128
+#elif BM == 64 && BN == 32
+#define LX 8
+#define LY 8
+#define TM 8
+#define TN 4
+#define THREADS 64
+#elif BM == 32 && BN == 32
+#define LX 8
+#define LY 8
+#define TM 4
+#define TN 4
+#define THREADS 64
+#else
+#error "Unsupported BM/BN tile combination"
+#endif
+
+layout(local_size_x = LX, local_size_y = LY, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { uvec4 x8[]; };
+layout(std430, binding = 1) readonly buffer W { uvec4 w8[]; };
+layout(std430, binding = 2) writeonly buffer Y { uvec2 y4[]; };
+layout(std430, binding = 3) readonly buffer Bias { vec4 bias4[]; };
+layout(std430, binding = 4) readonly buffer Skip { uvec2 skip4[]; };
+
+layout(push_constant) uniform Push {
+    int H;
+    int W;
+    int H_out;
+    int W_out;
+    int HW_out;
+    int C_in_pad;    // multiple of 16
+    int C_out;
+    int C_out_pad;   // multiple of BN
+    int KH;
+    int KW;
+    int stride;
+    int pad;
+    int in_off;      // fp16 elements (multiple of 8)
+    int in_stride;   // fp16 elements (multiple of 8)
+    int out_off;     // fp16 elements (multiple of 8)
+    int out_stride;  // fp16 elements (multiple of 8)
+    int skip_off;    // fp16 elements (multiple of 8)
+    int skip_stride; // fp16 elements (multiple of 8)
+    int has_bias;
+    int act_skip;    // bits 0..1: act (0=none, 1=SiLU, 2=Sigmoid), bit 2: has_skip
+} pc;
+
+const int BK = 16;
+const int KP = BK / 2;  // 8
+
+shared uvec4 tile_a[2][KP][BM / 4];
+shared uvec4 tile_b[2][KP][BN / 4];
+
+void mma_slice(inout uint part[TM][4], uvec4 a0,
+#if TM == 8
+               uvec4 a1,
+#endif
+               uvec4 b) {
+    f16vec2 av[TM];
+    f16vec2 bv[4];
+    [[unroll]] for (int q = 0; q < 4; ++q) {
+        av[q] = unpackFloat2x16(a0[q]);
+#if TM == 8
+        av[q + 4] = unpackFloat2x16(a1[q]);
+#endif
+        bv[q] = unpackFloat2x16(b[q]);
+    }
+    [[unroll]] for (int i = 0; i < TM; ++i)
+        [[unroll]] for (int j = 0; j < 4; ++j)
+            part[i][j] = packFloat2x16(fma(av[i], bv[j], unpackFloat2x16(part[i][j])));
+}
+
+void main() {
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int tid = ty * LX + tx;
+    const int br = int(gl_WorkGroupID.y) * BM;
+    const int bc = int(gl_WorkGroupID.x) * BN;
+
+    const int ci_blocks = pc.C_in_pad >> 4;
+#if K1X1 == 1
+    const int ns = ci_blocks;
+#else
+    const int ns = pc.KH * pc.KW * ci_blocks;
+#endif
+    const int in_off8 = pc.in_off >> 3;
+    const int in_stride8 = pc.in_stride >> 3;
+    const int nz = min(pc.H, 0);
+
+    // Staging coordinates for B (W): BN * 2 uvec4 loads total.
+    const int bn = tid >> 1;   // 0 .. BN-1
+    const int bq = tid & 1;    // 0 .. 1
+    int pb = ((bc + bn) << 1) + bq;
+    const int pb_step = pc.C_out_pad << 1;
+
+    // Staging coordinates for A (X).
+    const int ar = tid >> 1;
+    const int aq = tid & 1;
+
+#if K1X1 == 1
+    int pa0 = in_off8 + min(br + ar, pc.HW_out - 1) * in_stride8 + aq;
+    uvec4 wa0 = x8[pa0];
+#if BM == 64 && THREADS == 64
+    int pa1 = in_off8 + min(br + 32 + ar, pc.HW_out - 1) * in_stride8 + aq;
+    uvec4 wa1 = x8[pa1];
+#endif
+#else
+    const int grow0 = br + ar;
+    int ih0 = -100000;
+    int iw0 = -100000;
+    if (grow0 < pc.HW_out) {
+        const int oh = grow0 / pc.W_out;
+        const int ow = grow0 - oh * pc.W_out;
+        ih0 = oh * pc.stride - pc.pad;
+        iw0 = ow * pc.stride - pc.pad;
+    }
+#if BM == 64 && THREADS == 64
+    const int grow1 = br + 32 + ar;
+    int ih1 = -100000;
+    int iw1 = -100000;
+    if (grow1 < pc.HW_out) {
+        const int oh = grow1 / pc.W_out;
+        const int ow = grow1 - oh * pc.W_out;
+        ih1 = oh * pc.stride - pc.pad;
+        iw1 = ow * pc.stride - pc.pad;
+    }
+#endif
+    int kh = 0, kw = 0, cib = 0;
+    uvec4 wa0 = uvec4(0u);
+    {
+        const int ih = ih0;
+        const int iw = iw0;
+        if (uint(ih) < uint(pc.H) && uint(iw) < uint(pc.W)) {
+            wa0 = x8[in_off8 + (ih * pc.W + iw) * in_stride8 + aq];
+        }
+    }
+#if BM == 64 && THREADS == 64
+    uvec4 wa1 = uvec4(0u);
+    {
+        const int ih = ih1;
+        const int iw = iw1;
+        if (uint(ih) < uint(pc.H) && uint(iw) < uint(pc.W)) {
+            wa1 = x8[in_off8 + (ih * pc.W + iw) * in_stride8 + aq];
+        }
+    }
+#endif
+#endif
+
+    uvec4 wb = w8[pb];
+
+    vec4 acc[TM];
+    [[unroll]] for (int i = 0; i < TM; ++i) acc[i] = vec4(0.0);
+
+    int buf = 0;
+    for (int s = 0; s <= ns; ++s) {
+        {
+            const int sbuf = s == 0 ? 0 : (buf ^ 1);
+            if (s > 0 && s == ns) break;
+            [[unroll]] for (int q = 0; q < 4; ++q) {
+                tile_a[sbuf][4 * aq + q][ar >> 2][ar & 3] = wa0[q];
+#if BM == 64 && THREADS == 64
+                tile_a[sbuf][4 * aq + q][8 + (ar >> 2)][ar & 3] = wa1[q];
+#endif
+                tile_b[sbuf][4 * bq + q][bn >> 2][bn & 3] = wb[q];
+            }
+            barrier();
+            buf = sbuf;
+        }
+
+        if (s + 1 < ns) {
+            pb += pb_step;
+            wb = w8[pb];
+#if K1X1 == 1
+            pa0 += 2;
+            wa0 = x8[pa0];
+#if BM == 64 && THREADS == 64
+            pa1 += 2;
+            wa1 = x8[pa1];
+#endif
+#else
+            cib++;
+            if (cib == ci_blocks) {
+                cib = 0;
+                kw++;
+                if (kw == pc.KW) {
+                    kw = 0;
+                    kh++;
+                }
+            }
+            const int ih_a = ih0 + kh;
+            const int iw_a = iw0 + kw;
+            wa0 = (uint(ih_a) < uint(pc.H) && uint(iw_a) < uint(pc.W))
+                      ? x8[in_off8 + (ih_a * pc.W + iw_a) * in_stride8 + (cib << 1) + aq]
+                      : uvec4(0u);
+#if BM == 64 && THREADS == 64
+            const int ih_b = ih1 + kh;
+            const int iw_b = iw1 + kw;
+            wa1 = (uint(ih_b) < uint(pc.H) && uint(iw_b) < uint(pc.W))
+                      ? x8[in_off8 + (ih_b * pc.W + iw_b) * in_stride8 + (cib << 1) + aq]
+                      : uvec4(0u);
+#endif
+#endif
+        }
+
+        uint part[TM][4];
+        [[unroll]] for (int i = 0; i < TM; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j) part[i][j] = 0u;
+
+        const int a_row_grp = ty * (TM / 4);
+        for (int kp_base = 0; kp_base < 1 + nz; ++kp_base) {
+            uvec4 ra0 = tile_a[buf][0][a_row_grp];
+#if TM == 8
+            uvec4 ra1 = tile_a[buf][0][a_row_grp + 1];
+#endif
+            uvec4 rb0 = tile_b[buf][0][tx];
+            [[unroll]] for (int ku = 0; ku < KP; ++ku) {
+                uvec4 na0 = ra0;
+#if TM == 8
+                uvec4 na1 = ra1;
+#endif
+                uvec4 nb0 = rb0;
+                if (ku < KP - 1) {
+                    na0 = tile_a[buf][ku + 1][a_row_grp];
+#if TM == 8
+                    na1 = tile_a[buf][ku + 1][a_row_grp + 1];
+#endif
+                    nb0 = tile_b[buf][ku + 1][tx];
+                }
+                mma_slice(part, ra0,
+#if TM == 8
+                          ra1,
+#endif
+                          rb0);
+                ra0 = na0;
+#if TM == 8
+                ra1 = na1;
+#endif
+                rb0 = nb0;
+            }
+        }
+
+        [[unroll]] for (int i = 0; i < TM; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const vec2 p = vec2(unpackFloat2x16(part[i][j]));
+                acc[i][j] += p.x + p.y;
+            }
+    }
+
+    const int c0 = bc + tx * 4;
+    if (c0 >= pc.C_out) return;
+
+    const int out_off4 = pc.out_off >> 2;
+    const int out_stride4 = pc.out_stride >> 2;
+    const int skip_off4 = pc.skip_off >> 2;
+    const int skip_stride4 = pc.skip_stride >> 2;
+    const int c4_idx = c0 >> 2;
+    const vec4 bvec = pc.has_bias != 0 ? bias4[c4_idx] : vec4(0.0);
+    const int act = pc.act_skip & 3;
+    const bool has_skip = (pc.act_skip & 4) != 0;
+    const bool partial_tail = (c0 + 4 > pc.C_out);
+
+    for (int i = 0; i < TM; ++i) {
+        const int row = br + ty * TM + i;
+        if (row >= pc.HW_out) break;
+        vec4 v = acc[i] + bvec;
+        if (act == 1) {
+            v = v / (vec4(1.0) + exp(-v));
+        } else if (act == 2) {
+            v = vec4(1.0) / (vec4(1.0) + exp(-v));
+        }
+        if (has_skip) {
+            const uvec2 sk = skip4[skip_off4 + row * skip_stride4 + c4_idx];
+            v += vec4(unpackHalf2x16(sk.x), unpackHalf2x16(sk.y));
+        }
+        if (partial_tail) {
+            if (c0 + 1 >= pc.C_out) v.y = 0.0;
+            if (c0 + 2 >= pc.C_out) v.z = 0.0;
+            if (c0 + 3 >= pc.C_out) v.w = 0.0;
+        }
+        y4[out_off4 + row * out_stride4 + c4_idx] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    }
+}

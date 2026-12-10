@@ -194,6 +194,37 @@ OWL_API OwlTensor* owl_maxpool2d(OwlTensor* x, int k, int stride, int pad);
 OWL_API OwlTensor* owl_upsample2d(OwlTensor* x, int scale);
 OWL_API OwlTensor* owl_concat_ch(OwlTensor* a, OwlTensor* b);
 
+// Compiled NHWC FP16 Vision/YOLO graph runner (single-flush GPU execution).
+typedef struct OwlVisionRunner OwlVisionRunner;
+OWL_API OwlVisionRunner* owl_vision_runner_create(OwlContext* ctx, int in_c, int in_h, int in_w,
+                                                  int total_out_floats);
+OWL_API void owl_vision_runner_destroy(OwlVisionRunner* r);
+// Allocate a device-local NHWC FP16 activation buffer [h, w, c_stride] and return its id (>= 1).
+// Buffer 0 is always the converted model input [in_h, in_w, align16(in_c)].
+OWL_API int owl_vision_runner_alloc_buf(OwlVisionRunner* r, int h, int w, int c_stride);
+OWL_API int owl_vision_runner_add_conv2d(
+    OwlVisionRunner* r, int in_buf, int in_off, int in_stride, int out_buf, int out_off,
+    int out_stride, int skip_buf, int skip_off, int skip_stride, int h, int w, int c_in, int c_out,
+    int kh, int kw, int stride, int pad, int groups, int act, const float* w_f32,
+    const float* bias_f32);
+OWL_API int owl_vision_runner_add_maxpool2d(OwlVisionRunner* r, int in_buf, int in_off,
+                                            int in_stride, int out_buf, int out_off, int out_stride,
+                                            int h, int w, int c, int k, int stride, int pad);
+OWL_API int owl_vision_runner_add_upsample2d(OwlVisionRunner* r, int in_buf, int in_off,
+                                             int in_stride, int out_buf, int out_off,
+                                             int out_stride, int h, int w, int c, int scale);
+OWL_API int owl_vision_runner_add_copy_slice(OwlVisionRunner* r, int in_buf, int in_off,
+                                             int in_stride, int out_buf, int out_off,
+                                             int out_stride, int h, int w, int c);
+OWL_API int owl_vision_runner_add_add(OwlVisionRunner* r, int a_buf, int a_off, int a_stride,
+                                      int b_buf, int b_off, int b_stride, int out_buf, int out_off,
+                                      int out_stride, int h, int w, int c);
+OWL_API int owl_vision_runner_add_output(OwlVisionRunner* r, int in_buf, int in_off, int in_stride,
+                                         int h, int w, int c, int dst_offset);
+// Execute the full graph in one GPU submit/flush. If in_nchw is NULL, skips input upload/cast.
+// If out_flat is NULL, skips output cast/download (still flushes compute).
+OWL_API int owl_vision_runner_run(OwlVisionRunner* r, const float* in_nchw, float* out_flat);
+
 // Qwen3.5 hybrid runner. dims = {n_layers, hidden, ffn, heads, kv_heads, head_dim, rot_dim, vocab,
 // nk, nv}; fparams = {eps, rope_theta}.
 typedef struct OwlQwen35Runner OwlQwen35Runner;

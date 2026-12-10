@@ -1,0 +1,34 @@
+#version 450
+
+// Elementwise FP16 add of two strided NHWC [HW, C] slices (4 channels per thread).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer A { uvec2 a4[]; };
+layout(std430, binding = 1) readonly buffer B { uvec2 b4[]; };
+layout(std430, binding = 2) writeonly buffer Y { uvec2 y4[]; };
+
+layout(push_constant) uniform Push {
+    int HW;
+    int C;
+    int a_off;
+    int a_stride;
+    int b_off;
+    int b_stride;
+    int out_off;
+    int out_stride;
+} pc;
+
+void main() {
+    const int c4_cnt = (pc.C + 3) >> 2;
+    const int tid = int(gl_GlobalInvocationID.x);
+    if (tid >= pc.HW * c4_cnt) return;
+
+    const int row = tid / c4_cnt;
+    const int c4 = tid - row * c4_cnt;
+    const uvec2 av = a4[(pc.a_off >> 2) + row * (pc.a_stride >> 2) + c4];
+    const uvec2 bv = b4[(pc.b_off >> 2) + row * (pc.b_stride >> 2) + c4];
+    const vec4 s = vec4(unpackHalf2x16(av.x), unpackHalf2x16(av.y))
+                 + vec4(unpackHalf2x16(bv.x), unpackHalf2x16(bv.y));
+    y4[(pc.out_off >> 2) + row * (pc.out_stride >> 2) + c4] =
+        uvec2(packHalf2x16(s.xy), packHalf2x16(s.zw));
+}

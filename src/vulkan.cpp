@@ -549,11 +549,30 @@ namespace owl
     const VkDeviceSize align = std::max(alignment, kBlockGranularity);
     const VkDeviceSize bytes = align_up(size, align);
 
-    VkMemoryPropertyFlags props = prefer_device_local
-                                      ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                                      : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    const std::uint32_t type = find_memory_type(type_bits, props);
+    std::uint32_t type = UINT32_MAX;
+    if (!prefer_device_local)
+    {
+      const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+      for (std::uint32_t i = 0; i < memory_properties_.memoryTypeCount; ++i)
+      {
+        if ((type_bits & (1u << i)) &&
+            (memory_properties_.memoryTypes[i].propertyFlags & cached) == cached)
+        {
+          type = i;
+          break;
+        }
+      }
+    }
+    if (type == UINT32_MAX)
+    {
+      VkMemoryPropertyFlags props = prefer_device_local
+                                        ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                                        : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      type = find_memory_type(type_bits, props);
+    }
 
     Allocation best{};
     best.size = bytes;

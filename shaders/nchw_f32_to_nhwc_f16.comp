@@ -1,0 +1,35 @@
+#version 450
+
+// Convert NCHW FP32 [C, HW] -> NHWC FP16 [HW, C_pad] (padding tail channels with 0.0).
+// C_pad is a multiple of 8 (uvec4 stride per pixel). One pixel per thread.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { uvec4 y8[]; };
+
+layout(push_constant) uniform Push {
+    int C;
+    int HW;
+    int C_pad;
+} pc;
+
+void main() {
+    const int p = int(gl_GlobalInvocationID.x);
+    if (p >= pc.HW) return;
+
+    const int chunks8 = pc.C_pad >> 3;
+    for (int cg = 0; cg < chunks8; ++cg) {
+        const int c0 = cg << 3;
+        float vals[8];
+        for (int i = 0; i < 8; ++i) {
+            const int c = c0 + i;
+            vals[i] = (c < pc.C) ? x[c * pc.HW + p] : 0.0;
+        }
+        y8[p * chunks8 + cg] = uvec4(
+            packHalf2x16(vec2(vals[0], vals[1])),
+            packHalf2x16(vec2(vals[2], vals[3])),
+            packHalf2x16(vec2(vals[4], vals[5])),
+            packHalf2x16(vec2(vals[6], vals[7]))
+        );
+    }
+}

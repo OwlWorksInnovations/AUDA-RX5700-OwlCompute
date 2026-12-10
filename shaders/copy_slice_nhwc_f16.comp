@@ -1,0 +1,27 @@
+#version 450
+
+// Copy a strided channel slice [HW, C] between NHWC FP16 buffers (4 channels per thread).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { uvec2 x4[]; };
+layout(std430, binding = 1) writeonly buffer Y { uvec2 y4[]; };
+
+layout(push_constant) uniform Push {
+    int HW;
+    int C;
+    int in_off;
+    int in_stride;
+    int out_off;
+    int out_stride;
+} pc;
+
+void main() {
+    const int c4_cnt = (pc.C + 3) >> 2;
+    const int tid = int(gl_GlobalInvocationID.x);
+    if (tid >= pc.HW * c4_cnt) return;
+
+    const int row = tid / c4_cnt;
+    const int c4 = tid - row * c4_cnt;
+    y4[(pc.out_off >> 2) + row * (pc.out_stride >> 2) + c4] =
+        x4[(pc.in_off >> 2) + row * (pc.in_stride >> 2) + c4];
+}

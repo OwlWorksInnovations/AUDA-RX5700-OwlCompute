@@ -129,6 +129,13 @@ set(OWL_SHADERS
   maxpool2d
   upsample2d
   concat2
+  dwconv2d_nhwc_f16
+  maxpool2d_nhwc_f16
+  upsample2d_nhwc_f16
+  copy_slice_nhwc_f16
+  add_nhwc_f16
+  nchw_f32_to_nhwc_f16
+  nhwc_f16_to_nchw_f32
   lora_vec_a
   lora_vec_b_add
   matmul_q4k_batch
@@ -185,6 +192,12 @@ set(OWL_SHADER_VARIANTS
   "deltanet_f16|deltanet|F16_STATE=1"
   "deltanet_fab_f16|deltanet|FUSED_AB=1,F16_STATE=1"
   "matmul_q5k_f16a|matmul_q5k|F16A=1"
+  "conv2d_nhwc_64x64|conv2d_nhwc_f16|BM=64,BN=64,K1X1=0"
+  "conv2d_nhwc_64x32|conv2d_nhwc_f16|BM=64,BN=32,K1X1=0"
+  "conv2d_nhwc_32x32|conv2d_nhwc_f16|BM=32,BN=32,K1X1=0"
+  "conv1x1_nhwc_64x64|conv2d_nhwc_f16|BM=64,BN=64,K1X1=1"
+  "conv1x1_nhwc_64x32|conv2d_nhwc_f16|BM=64,BN=32,K1X1=1"
+  "conv1x1_nhwc_32x32|conv2d_nhwc_f16|BM=32,BN=32,K1X1=1"
 )
 foreach(variant ${OWL_SHADER_VARIANTS})
   string(REPLACE "|" ";" parts "${variant}")

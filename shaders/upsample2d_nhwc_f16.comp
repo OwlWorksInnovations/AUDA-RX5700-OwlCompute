@@ -1,0 +1,36 @@
+#version 450
+
+// Nearest-neighbor 2D upsample on NHWC FP16 (batch=1), 4 channels per thread.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { uvec2 x4[]; };
+layout(std430, binding = 1) writeonly buffer Y { uvec2 y4[]; };
+
+layout(push_constant) uniform Push {
+    int H;
+    int W;
+    int C;
+    int scale;
+    int in_off;
+    int in_stride;
+    int out_off;
+    int out_stride;
+} pc;
+
+void main() {
+    const int c4_cnt = (pc.C + 3) >> 2;
+    const int H_out = pc.H * pc.scale;
+    const int W_out = pc.W * pc.scale;
+    const int tid = int(gl_GlobalInvocationID.x);
+    if (tid >= H_out * W_out * c4_cnt) return;
+
+    const int row = tid / c4_cnt;
+    const int c4 = tid - row * c4_cnt;
+    const int oh = row / W_out;
+    const int ow = row - oh * W_out;
+    const int ih = oh / pc.scale;
+    const int iw = ow / pc.scale;
+
+    y4[(pc.out_off >> 2) + row * (pc.out_stride >> 2) + c4] =
+        x4[(pc.in_off >> 2) + (ih * pc.W + iw) * (pc.in_stride >> 2) + c4];
+}

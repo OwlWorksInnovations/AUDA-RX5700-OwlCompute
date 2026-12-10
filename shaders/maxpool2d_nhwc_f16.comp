@@ -1,0 +1,59 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// MaxPool2D on NHWC FP16 (batch=1), 4 channels per thread.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { uvec2 x4[]; };
+layout(std430, binding = 1) writeonly buffer Y { uvec2 y4[]; };
+
+layout(push_constant) uniform Push {
+    int H;
+    int W;
+    int H_out;
+    int W_out;
+    int C;
+    int K;
+    int stride;
+    int pad;
+    int in_off;
+    int in_stride;
+    int out_off;
+    int out_stride;
+} pc;
+
+void main() {
+    const int c4_cnt = (pc.C + 3) >> 2;
+    const int hw_out = pc.H_out * pc.W_out;
+    const int tid = int(gl_GlobalInvocationID.x);
+    if (tid >= hw_out * c4_cnt) return;
+
+    const int row = tid / c4_cnt;
+    const int c4 = tid - row * c4_cnt;
+    const int oh = row / pc.W_out;
+    const int ow = row - oh * pc.W_out;
+
+    const int in_off4 = pc.in_off >> 2;
+    const int in_stride4 = pc.in_stride >> 2;
+    const int out_off4 = pc.out_off >> 2;
+    const int out_stride4 = pc.out_stride >> 2;
+
+    vec4 best = vec4(-3.402823466e+38);
+    for (int kh = 0; kh < pc.K; ++kh) {
+        const int ih = oh * pc.stride - pc.pad + kh;
+        if (ih < 0 || ih >= pc.H) continue;
+        for (int kw = 0; kw < pc.K; ++kw) {
+            const int iw = ow * pc.stride - pc.pad + kw;
+            if (iw < 0 || iw >= pc.W) continue;
+            const uvec2 xv = x4[in_off4 + (ih * pc.W + iw) * in_stride4 + c4];
+            best = max(best, vec4(unpackHalf2x16(xv.x), unpackHalf2x16(xv.y)));
+        }
+    }
+    const int c0 = c4 << 2;
+    if (c0 + 4 > pc.C) {
+        if (c0 + 1 >= pc.C) best.y = 0.0;
+        if (c0 + 2 >= pc.C) best.z = 0.0;
+        if (c0 + 3 >= pc.C) best.w = 0.0;
+    }
+    y4[out_off4 + row * out_stride4 + c4] = uvec2(packHalf2x16(best.xy), packHalf2x16(best.zw));
+}

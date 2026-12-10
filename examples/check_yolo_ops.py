@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import owlcompute as owl
-from owlcompute.yolo import accelerate_torch_model
+from owlcompute.yolo import accelerate_torch_model, compile_torch_model
 
 owl.set_matmul_precision("fp32")
 ctx = owl.Context()
@@ -61,7 +61,13 @@ with torch.no_grad():
     y_gpu = gpu_model(x).numpy()
 
 rel_err = float(np.max(np.abs(y_gpu - y_ref)) / (np.max(np.abs(y_ref)) + 1e-12))
-print(f"{'ok ' if rel_err < 1e-4 else 'FAIL'} MiniYOLOBlock (Conv+BN+SiLU, DWConv, 1x1, MaxPool, Upsample): rel_err={rel_err:.2e}")
+print(f"{'ok ' if rel_err < 1e-4 else 'FAIL'} MiniYOLOBlock (eager wrapper): rel_err={rel_err:.2e}")
+
+compiled_model = compile_torch_model(ref_model, ctx, input_shape=(1, 3, 64, 64))
+with torch.no_grad():
+    y_comp = compiled_model(x).numpy()
+comp_err = float(np.max(np.abs(y_comp - y_ref)) / (np.max(np.abs(y_ref)) + 1e-12))
+print(f"{'ok ' if comp_err < 5e-3 else 'FAIL'} MiniYOLOBlock (compiled NHWC FP16): rel_err={comp_err:.2e}")
 
 # Also test concat_ch directly
 a = np.random.randn(16, 32, 32).astype(np.float32)
@@ -71,6 +77,6 @@ c_ref = np.concatenate([a, b], axis=0)
 c_err = float(np.max(np.abs(c_gpu - c_ref)))
 print(f"{'ok ' if c_err == 0.0 else 'FAIL'} concat_ch: max_err={c_err:.2e}")
 
-ok = rel_err < 1e-4 and c_err == 0.0
+ok = rel_err < 1e-4 and comp_err < 5e-3 and c_err == 0.0
 print("all ok" if ok else "FAILED")
 raise SystemExit(0 if ok else 1)
