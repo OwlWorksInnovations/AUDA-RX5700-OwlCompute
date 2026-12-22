@@ -12,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace owl
@@ -19,6 +20,31 @@ namespace owl
 
   namespace
   {
+
+    // memcpy split over 4 threads once it is large; the source is often a cold file mapping,
+    // where page faults dominate and run in parallel.
+    void copy_parallel(void *dst, const void *src, std::size_t bytes)
+    {
+      constexpr std::size_t kThreads = 4;
+      if (bytes < (std::size_t{4} << 20))
+      {
+        std::memcpy(dst, src, bytes);
+        return;
+      }
+      const std::size_t part = (bytes / kThreads + 4095) & ~std::size_t{4095};
+      auto run = [=](std::size_t i)
+      {
+        const std::size_t begin = std::min(bytes, i * part), end = std::min(bytes, begin + part);
+        std::memcpy(static_cast<std::uint8_t *>(dst) + begin,
+                    static_cast<const std::uint8_t *>(src) + begin, end - begin);
+      };
+      std::array<std::thread, kThreads - 1> workers;
+      for (std::size_t i = 1; i < kThreads; ++i)
+        workers[i - 1] = std::thread(run, i);
+      run(0);
+      for (auto &w : workers)
+        w.join();
+    }
 
     const char *result_name(VkResult r)
     {
@@ -861,8 +887,15 @@ namespace owl
       return;
     }
 
-    auto staging = create_buffer(bytes, false, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    std::memcpy(staging->mapped(), data, bytes);
+    // Large uploads go through one fixed-size staging buffer that the pool keeps reusing: a
+    // fresh host allocation per tensor costs more in page faults than the copy itself.
+    constexpr std::size_t kChunk = std::size_t{32} << 20;
+    const auto *src = static_cast<const std::uint8_t *>(data);
+    for (; bytes > kChunk; bytes -= kChunk, src += kChunk, offset += kChunk)
+      upload(buffer, src, kChunk, offset);
+    const std::size_t request = bytes > (std::size_t{1} << 20) ? kChunk : bytes;
+    auto staging = create_buffer(request, false, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    copy_parallel(staging->mapped(), src, bytes);
     immediate_submit([&](VkCommandBuffer cmd)
                      {
     VkBufferCopy copy{};

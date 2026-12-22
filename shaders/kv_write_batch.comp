@@ -1,0 +1,40 @@
+#version 450
+// Append K and V of a batch to per-slot fp16 caches, fusing + qkv_bias and per-batch pos[b].
+// qkv [B*T, 3*C] fp32 (q | k | v), slot [B] int32, pos [B] int32, qkv_b [3*C] fp32,
+// cache [slots, S, C] fp16.
+// Grid: (B * T, 1, 1), local_size = (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QKV2 { vec2 qkv2[]; };
+layout(std430, binding = 1) readonly buffer Slot { int slot[]; };
+layout(std430, binding = 2) writeonly buffer KC { uint kc[]; };
+layout(std430, binding = 3) writeonly buffer VC { uint vc[]; };
+layout(std430, binding = 4) readonly buffer Pos { int pos[]; };
+layout(std430, binding = 5) readonly buffer QKVB2 { vec2 qkvb2[]; };
+
+layout(push_constant) uniform Push {
+    int T;
+    int C;
+    int S;
+    int has_bias;
+} pc;
+
+void main() {
+    const int row = int(gl_WorkGroupID.x);
+    const int hc = pc.C >> 1;
+    const int b = row / pc.T;
+    const int t = row - b * pc.T;
+    const int dst = (slot[b] * pc.S + pos[b] + t) * hc;
+    const int k_base = row * 3 * hc + hc;
+    const int v_base = k_base + hc;
+    for (int j = int(gl_LocalInvocationID.x); j < hc; j += 256) {
+        vec2 kv = qkv2[k_base + j];
+        vec2 vv = qkv2[v_base + j];
+        if (pc.has_bias != 0) {
+            kv += qkvb2[hc + j];
+            vv += qkvb2[2 * hc + j];
+        }
+        kc[dst + j] = packHalf2x16(kv);
+        vc[dst + j] = packHalf2x16(vv);
+    }
+}

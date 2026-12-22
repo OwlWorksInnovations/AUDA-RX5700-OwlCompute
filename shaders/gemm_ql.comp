@@ -63,11 +63,11 @@ layout(push_constant) uniform Push {
     int M;
     int N;
     int K;
-    int transA;   // must be 0
+    int lda;      // row stride of A in elements (0 = K, multiple of 8)
     int transB;   // must equal TRANSB
     float alpha;
     int ksplit;   // 0 or 1 = normal; >1 = split-K chunks along gl_WorkGroupID.z (EPI == 0)
-    int strideB;
+    int ldb;      // row stride of B^T [N, ldb] in elements (0 = K, TRANSB only)
     int strideC;  // M * N when ksplit > 1
     int has_bias;
     int R;
@@ -126,16 +126,18 @@ void main() {
     // per 64-byte row segment). B^T [N,K]: column bc + (tid >> 2), k
     // 8 (tid & 3) .. +7. B [K,N]: k-pair kb = tid >> 4, columns
     // bc + 4 (tid & 15) .. +3 of rows 2kb and 2kb + 1 (interleaved).
+    const int lda = pc.lda > 0 ? pc.lda : pc.K;
+    const int ldb = pc.ldb > 0 ? pc.ldb : pc.K;
     const int ar = tid >> 2;
     const int aq = tid & 3;
-    int pa0 = ((min(br + ar, pc.M - 1) * pc.K + 8 * aq) >> 3) + s0 * (BK / 8);
-    int pa1 = ((min(br + 64 + ar, pc.M - 1) * pc.K + 8 * aq) >> 3) + s0 * (BK / 8);
+    int pa0 = ((min(br + ar, pc.M - 1) * lda + 8 * aq) >> 3) + s0 * (BK / 8);
+    int pa1 = ((min(br + 64 + ar, pc.M - 1) * lda + 8 * aq) >> 3) + s0 * (BK / 8);
     const int bn = tid >> 2;
     const int kb = tid >> 4;
     const int bq = tid & 15;
     const int sb = b_kc ? BK / 8 : 8 * pc.N;  // per-slice advance (uvec4 / uvec2)
     const int rb = pc.N >> 2;                 // uvec2 per row of B [K,N]
-    int pb = (b_kc ? (((bc + bn) * pc.K + 8 * aq) >> 3) : ((2 * kb * pc.N + bc + 4 * bq) >> 2)) + s0 * sb;
+    int pb = (b_kc ? (((bc + bn) * ldb + 8 * aq) >> 3) : ((2 * kb * pc.N + bc + 4 * bq) >> 2)) + s0 * sb;
 
     vec4 acc[8];
     [[unroll]] for (int i = 0; i < 8; ++i) acc[i] = vec4(0.0);

@@ -1,0 +1,235 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+#if FP16_MMA
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+// Tiled FlashAttention for head_dim = 64 with broadcastable additive mask.
+// q [B, T, C], k and v [B, S, C] fp32 -> o [B, T, C] fp32 (C = H * 64).
+// Grid: (ceildiv(T, 64), H, B), local_size = (16, 8, 1) -> 128 threads (4 Wave32).
+// Tile: BM = 64 queries, BN = 32 keys, D = 64.
+// XOR-swizzled LDS (zero bank conflicts, exact 32 KB in fp32 / 20 KB in fp16) +
+// masked-block V/PV skip for causal/windowed attention.
+#ifndef FP16_MMA
+#define FP16_MMA 0
+#endif
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Q4 { vec4 q4[]; };
+layout(std430, binding = 1) readonly buffer K4 { vec4 k4[]; };
+layout(std430, binding = 2) readonly buffer V4 { vec4 v4[]; };
+layout(std430, binding = 3) readonly buffer M { float m[]; };
+layout(std430, binding = 4) writeonly buffer O4 { vec4 o4[]; };
+
+layout(push_constant) uniform Push {
+    int T, S, C, has_mask;
+    int mb, mh, mt, ms;  // mask strides
+    float scale;
+} pc;
+
+#if FP16_MMA
+shared uvec2 q_lds[64][16];   // 8 KB
+shared uvec2 kv_lds[32][16];  // 4 KB
+shared float p_lds[32][64];   // 8 KB
+#else
+shared vec4 q_lds[64][16];    // 16 KB
+shared vec4 kv_lds[32][16];   // 8 KB
+shared float p_lds[32][64];   // 8 KB
+#endif
+shared uint blk_active;
+
+void main() {
+    const int tx = int(gl_LocalInvocationID.x);  // 0..15
+    const int ty = int(gl_LocalInvocationID.y);  // 0..7
+    const int tid = ty * 16 + tx;                // 0..127
+    const int t0 = int(gl_WorkGroupID.x) * 64;
+    const int h = int(gl_WorkGroupID.y);
+    const int b = int(gl_WorkGroupID.z);
+    if (pc.S <= 0 || t0 >= pc.T) return;
+
+    const int qc = pc.C >> 2;  // vec4 per row
+    const int h_off = h * 16;  // 64 floats = 16 vec4
+    const int q_base = b * pc.T * qc + h_off;
+    const int kv_base = b * pc.S * qc + h_off;
+    const int m_bh = b * pc.mb + h * pc.mh;
+    const float LOG2E = 1.4426950408889634;
+    const float qscale = pc.scale * LOG2E;
+
+    // Load 64 x 64 Q tile into XOR-swizzled LDS once.
+    [[unroll]] for (int u = 0; u < 8; ++u) {
+        const int r = ty + 8 * u;
+        const int gr = t0 + r;
+        const vec4 qv = gr < pc.T ? q4[q_base + gr * qc + tx] * qscale : vec4(0.0);
+        const int sw_c = tx ^ (r & 15);
+#if FP16_MMA
+        q_lds[r][sw_c] = uvec2(packHalf2x16(qv.xy), packHalf2x16(qv.zw));
+#else
+        q_lds[r][sw_c] = qv;
+#endif
+    }
+
+    float m_i[8];
+    float l_i[8];
+    vec4 o_acc[8];
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        m_i[i] = -1e30;
+        l_i[i] = 0.0;
+        o_acc[i] = vec4(0.0);
+    }
+
+    barrier();
+
+    for (int s0 = 0; s0 < pc.S; s0 += 32) {
+        // Load 32 x 64 K tile into XOR-swizzled LDS.
+        [[unroll]] for (int u = 0; u < 4; ++u) {
+            const int r = ty + 8 * u;
+            const int gs = s0 + r;
+            const vec4 kv = gs < pc.S ? k4[kv_base + gs * qc + tx] : vec4(0.0);
+            const int sw_c = tx ^ (r & 15);
+#if FP16_MMA
+            kv_lds[r][sw_c] = uvec2(packHalf2x16(kv.xy), packHalf2x16(kv.zw));
+#else
+            kv_lds[r][sw_c] = kv;
+#endif
+        }
+        if (tid == 0) blk_active = 0u;
+        barrier();
+
+        // Compute S = Q @ K^T for 8 rows (ty + 8*i) x 2 key cols (tx, tx + 16).
+        // Zero LDS bank conflicts thanks to XOR swizzle!
+        vec2 sc[8];
+#if FP16_MMA
+        uint p0[8], p1[8];
+        [[unroll]] for (int i = 0; i < 8; ++i) { p0[i] = 0u; p1[i] = 0u; }
+        for (int d = 0; d < 16; ++d) {
+            const int kd = d ^ tx;
+            const uvec2 k0 = kv_lds[tx][kd];
+            const uvec2 k1 = kv_lds[tx + 16][kd];
+            const f16vec2 k0a = unpackFloat2x16(k0.x), k0b = unpackFloat2x16(k0.y);
+            const f16vec2 k1a = unpackFloat2x16(k1.x), k1b = unpackFloat2x16(k1.y);
+            [[unroll]] for (int i = 0; i < 8; ++i) {
+                const int r = ty + 8 * i;
+                const uvec2 qv = q_lds[r][d ^ (r & 15)];
+                const f16vec2 qa = unpackFloat2x16(qv.x), qb = unpackFloat2x16(qv.y);
+                f16vec2 a0 = unpackFloat2x16(p0[i]);
+                a0 = fma(qa, k0a, a0);
+                a0 = fma(qb, k0b, a0);
+                p0[i] = packFloat2x16(a0);
+                f16vec2 a1 = unpackFloat2x16(p1[i]);
+                a1 = fma(qa, k1a, a1);
+                a1 = fma(qb, k1b, a1);
+                p1[i] = packFloat2x16(a1);
+            }
+        }
+        [[unroll]] for (int i = 0; i < 8; ++i) {
+            const vec2 v0 = vec2(unpackFloat2x16(p0[i]));
+            const vec2 v1 = vec2(unpackFloat2x16(p1[i]));
+            sc[i] = vec2(v0.x + v0.y, v1.x + v1.y);
+        }
+#else
+        [[unroll]] for (int i = 0; i < 8; ++i) sc[i] = vec2(0.0);
+        for (int d = 0; d < 16; ++d) {
+            const int kd = d ^ tx;
+            const vec4 k0 = kv_lds[tx][kd];
+            const vec4 k1 = kv_lds[tx + 16][kd];
+            [[unroll]] for (int i = 0; i < 8; ++i) {
+                const int r = ty + 8 * i;
+                const vec4 qv = q_lds[r][d ^ (r & 15)];
+                sc[i].x = fma(qv.x, k0.x, fma(qv.y, k0.y, fma(qv.z, k0.z, fma(qv.w, k0.w, sc[i].x))));
+                sc[i].y = fma(qv.x, k1.x, fma(qv.y, k1.y, fma(qv.z, k1.z, fma(qv.w, k1.w, sc[i].y))));
+            }
+        }
+#endif
+
+        // Online softmax across the 32 keys (tx in 0..15 -> 16-lane subgroup ops).
+        const int gs0 = s0 + tx;
+        const int gs1 = s0 + tx + 16;
+        const bool ok0 = gs0 < pc.S;
+        const bool ok1 = gs1 < pc.S;
+        bool nz = false;
+        [[unroll]] for (int i = 0; i < 8; ++i) {
+            const int r = ty + 8 * i;
+            const int gr = t0 + r;
+            float e0 = ok0 ? sc[i].x : -1e30;
+            float e1 = ok1 ? sc[i].y : -1e30;
+            if (pc.has_mask != 0 && gr < pc.T) {
+                const int mr = m_bh + gr * pc.mt;
+                if (ok0) e0 += max(m[mr + gs0 * pc.ms], -1e9) * LOG2E;
+                if (ok1) e1 += max(m[mr + gs1 * pc.ms], -1e9) * LOG2E;
+            }
+            const float row_max = subgroupClusteredMax(max(e0, e1), 16);
+            const float m_new = max(m_i[i], row_max);
+            const float corr = exp2(m_i[i] - m_new);
+            const float w0 = ok0 ? exp2(e0 - m_new) : 0.0;
+            const float w1 = ok1 ? exp2(e1 - m_new) : 0.0;
+            const float row_sum = subgroupClusteredAdd(w0 + w1, 16);
+            if (row_sum > 0.0 && gr < pc.T) nz = true;
+            l_i[i] = l_i[i] * corr + row_sum;
+            m_i[i] = m_new;
+            o_acc[i] *= corr;
+            p_lds[tx][r ^ (tx & 7)] = w0;
+            p_lds[tx + 16][r ^ (tx & 7)] = w1;
+        }
+        if (pc.has_mask != 0 && nz) atomicOr(blk_active, 1u);
+        barrier();
+
+        if (pc.has_mask != 0 && blk_active == 0u) {
+            continue;
+        }
+
+        // Load 32 x 64 V tile into XOR-swizzled kv_lds.
+        [[unroll]] for (int u = 0; u < 4; ++u) {
+            const int r = ty + 8 * u;
+            const int gs = s0 + r;
+            const vec4 vv = gs < pc.S ? v4[kv_base + gs * qc + tx] : vec4(0.0);
+            const int sw_c = tx ^ (r & 15);
+#if FP16_MMA
+            kv_lds[r][sw_c] = uvec2(packHalf2x16(vv.xy), packHalf2x16(vv.zw));
+#else
+            kv_lds[r][sw_c] = vv;
+#endif
+        }
+        barrier();
+
+        // Accumulate O += P @ V: 8 query rows x 4 output dims (vec4) per thread.
+        const int k_lim = min(32, pc.S - s0);
+#if FP16_MMA
+        uint oa[8], ob[8];
+        [[unroll]] for (int i = 0; i < 8; ++i) { oa[i] = 0u; ob[i] = 0u; }
+        for (int k = 0; k < k_lim; ++k) {
+            const uvec2 vv = kv_lds[k][tx ^ (k & 15)];
+            const f16vec2 va = unpackFloat2x16(vv.x);
+            const f16vec2 vb = unpackFloat2x16(vv.y);
+            const int sw = k & 7;
+            [[unroll]] for (int i = 0; i < 8; ++i) {
+                const f16vec2 pv = f16vec2(float16_t(p_lds[k][(ty + 8 * i) ^ sw]));
+                oa[i] = packFloat2x16(fma(pv, va, unpackFloat2x16(oa[i])));
+                ob[i] = packFloat2x16(fma(pv, vb, unpackFloat2x16(ob[i])));
+            }
+        }
+        [[unroll]] for (int i = 0; i < 8; ++i) {
+            o_acc[i] += vec4(vec2(unpackFloat2x16(oa[i])), vec2(unpackFloat2x16(ob[i])));
+        }
+#else
+        for (int k = 0; k < k_lim; ++k) {
+            const vec4 vv = kv_lds[k][tx ^ (k & 15)];
+            const int sw = k & 7;
+            [[unroll]] for (int i = 0; i < 8; ++i) {
+                const float pv = p_lds[k][(ty + 8 * i) ^ sw];
+                o_acc[i] = fma(vec4(pv), vv, o_acc[i]);
+            }
+        }
+#endif
+        barrier();
+    }
+
+    // Normalize and write 64 x 64 O tile.
+    [[unroll]] for (int i = 0; i < 8; ++i) {
+        const int gr = t0 + ty + 8 * i;
+        if (gr < pc.T) {
+            o4[q_base + gr * qc + tx] = o_acc[i] * (1.0 / l_i[i]);
+        }
+    }
+}

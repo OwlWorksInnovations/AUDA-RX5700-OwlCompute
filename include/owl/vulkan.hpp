@@ -113,6 +113,8 @@ class Context : public std::enable_shared_from_this<Context> {
   // Device memory currently held in VkDeviceMemory blocks (live + pooled).
   std::size_t allocated_bytes() const;
   std::size_t pooled_bytes() const { return static_cast<std::size_t>(pool_bytes_); }
+  // Destroy pooled buffers, largest first, until at most keep_bytes remain. Flush first.
+  void trim_pool(VkDeviceSize keep_bytes);
 
   // Per-kernel GPU profiler, enabled with OWL_PROFILE=1 (or set_profiling).
   // Every dispatch is bracketed by timestamps; a dispatch's time is its end
@@ -171,7 +173,6 @@ class Context : public std::enable_shared_from_this<Context> {
                       VkDeviceSize request_size);
   // Destroy pooled buffers until at most keep_bytes remain pooled, then free
   // memory blocks that became empty. Must not be called while recording.
-  void trim_pool(VkDeviceSize keep_bytes);
   void destroy_pending();
   void destroy_pool();
   Context() = default;

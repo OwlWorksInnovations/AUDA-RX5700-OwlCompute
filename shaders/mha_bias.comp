@@ -1,0 +1,46 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+// Multi-head attention with an additive, broadcastable mask, head_dim 64.
+// q [B, T, C], k and v [B, S, C] fp32 -> o [B, T, C]
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(std430, binding = 0) readonly buffer Q { vec2 q[]; };
+layout(std430, binding = 1) readonly buffer K { vec2 k[]; };
+layout(std430, binding = 2) readonly buffer V { vec2 v[]; };
+layout(std430, binding = 3) readonly buffer M { float m[]; };
+layout(std430, binding = 4) writeonly buffer O { vec2 o[]; };
+layout(push_constant) uniform Push {
+    int T, S, C, has_mask;
+    int mb, mh, mt, ms;  // mask strides
+    float scale;
+} pc;
+
+shared float sm[4];
+shared float sl[4];
+shared vec2 so[4][33];
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x), wy = int(gl_LocalInvocationID.y);
+    const int t = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y), b = int(gl_WorkGroupID.z);
+    const int hc = pc.C >> 1, at = (b * pc.T + t) * hc + h * 32 + lane;
+    const int base = b * pc.S * hc + h * 32 + lane, mbase = b * pc.mb + h * pc.mh + t * pc.mt;
+    const vec2 qv = q[at] * (pc.scale * 1.4426950408889634);
+    float mx = -1e30, l = 0.0;
+    vec2 acc = vec2(0.0);
+    for (int s = wy; s < pc.S; s += 4) {
+        float e = subgroupClusteredAdd(dot(qv, k[base + s * hc]), 32);
+        if (pc.has_mask != 0) e += max(m[mbase + s * pc.ms], -1e9) * 1.4426950408889634;
+        const float n = max(mx, e), c = exp2(mx - n), w = exp2(e - n);
+        l = l * c + w;
+        acc = acc * c + v[base + s * hc] * w;
+        mx = n;
+    }
+    if (lane == 0) { sm[wy] = mx; sl[wy] = l; }
+    so[wy][lane] = acc;
+    barrier();
+    if (wy == 0) {
+        const float a = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+        const vec4 w = exp2(vec4(sm[0], sm[1], sm[2], sm[3]) - a);
+        o[at] = (so[0][lane] * w.x + so[1][lane] * w.y + so[2][lane] * w.z + so[3][lane] * w.w) /
+                dot(w, vec4(sl[0], sl[1], sl[2], sl[3]));
+    }
+}

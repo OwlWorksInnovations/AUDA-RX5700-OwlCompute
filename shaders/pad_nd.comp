@@ -1,0 +1,51 @@
+#version 450
+// Single-pass 5D Pad: mode 0 = constant, 1 = reflect, 2 = edge.
+// Grid: (min(groups, 65280), ceildiv(groups, 65280), 1), local_size = (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int n, mode;
+    float pad_val;
+    int in_dims[5];
+    int out_dims[5];
+    int pad_pre[5];
+    int in_strides[5];
+} pc;
+
+void main() {
+    const int i = int(gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x) +
+                  int(gl_WorkGroupID.y) * 65280 * 256;
+    if (i >= pc.n) return;
+
+    int r = i;
+    int src = 0;
+    for (int d = 4; d >= 0; --d) {
+        const int od = pc.out_dims[d];
+        const int q = (od == 1) ? r : (r / od);
+        const int c = (od == 1) ? 0 : (r - q * od);
+        r = q;
+        const int id = pc.in_dims[d];
+        int idx = c - pc.pad_pre[d];
+        if (idx < 0 || idx >= id) {
+            if (pc.mode == 0) {
+                y[i] = pc.pad_val;
+                return;
+            } else if (pc.mode == 1) {
+                if (id <= 1) {
+                    idx = 0;
+                } else {
+                    const int period = 2 * (id - 1);
+                    const int p = abs(idx) % period;
+                    idx = p < id ? p : (period - p);
+                }
+            } else {
+                idx = clamp(idx, 0, id - 1);
+            }
+        }
+        src += idx * pc.in_strides[d];
+    }
+    y[i] = x[src];
+}

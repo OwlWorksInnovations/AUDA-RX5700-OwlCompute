@@ -70,6 +70,8 @@ struct MatmulPush {
   int stride_a = 0;
   int stride_b = 0;
   int stride_c = 0;
+  int lda = 0;  // row strides of A [M,K] / B^T [N,K] (0 = K), reg64/reg128 only
+  int ldb = 0;
 };
 
 struct BiasPush {
@@ -166,6 +168,8 @@ struct MatmulF16Push {
   int stride_b = 0;
   int stride_c = 0;
   int ksplit = 0;    // matmul_f16p128 split-K chunk (0 = off)
+  int lda = 0;       // row strides (0 = K), matmul_f16p32 only
+  int ldb = 0;
 };
 
 // "fp32" (default), "fp16" (fp16 storage, fp32 math) or "fp16p" (fp16 storage
@@ -282,9 +286,9 @@ Tensor matmul_f16_kernel(const Tensor& a16, const Tensor& b16, std::int64_t M, s
   if (kind != "fp16" && batch == 1 && !trans_a && N >= 64 && (N % 64) == 0 && (K % 32) == 0 &&
       (big || (M >= 64 && tiles128 >= 16))) {
     struct GemmQlPush {
-      int M, N, K, transA, transB;
+      int M, N, K, lda, transB;
       float alpha;
-      int ksplit, strideB, strideC, has_bias, R;
+      int ksplit, ldb, strideC, has_bias, R;
       float lscale;
       int ls_n, ls_r, ldx, lmode, seg1, seg2, has_res, store_gu;
       float oscale;
@@ -403,7 +407,7 @@ Tensor fp16_operand(const Tensor& x, float scale) {
   if (scale != 1.0f || !g_fp16_cache) return cast_to_f16_scaled(x, scale);
   const std::uint64_t version = x.buffer()->version();
   Tensor cached = x.fp16_cache();
-  if (cached.valid() && x.fp16_cache_version() == version) {
+  if (cached.valid() && x.fp16_cache_version() == version && cached.shape() == x.shape()) {
     ++g_fp16_cache_hits;
     return cached;
   }
@@ -411,6 +415,98 @@ Tensor fp16_operand(const Tensor& x, float scale) {
   Tensor copy = cast_to_f16_scaled(x, 1.0f);
   x.set_fp16_cache(copy, version);
   return copy;
+}
+
+// Rows a multiple of 2 KiB apart hit the same memory channels / cache sets and cost a GEMM up to
+// 3.6x on the RX 5700. padded_ld() gives the row stride to use instead (K when it is fine).
+std::int64_t padded_ld(std::int64_t K, std::int64_t elem_bytes) {
+  return (K * elem_bytes) % 2048 == 0 ? K + 32 : K;
+}
+
+// x [rows, cols] copied to row stride ld; to_f16 casts (and scales) an fp32 x.
+Tensor repad(const Tensor& x, std::int64_t ld, bool to_f16, float scale = 1.0f) {
+  const std::int64_t rows = x.shape()[0], cols = x.shape()[1];
+  const bool x16 = x.dtype() == DType::Float16;
+  struct Push {
+    int rows, cols, ld, mode;
+    float scale;
+  } pc{static_cast<int>(rows), static_cast<int>(cols), static_cast<int>(ld),
+       x16 ? 2 : (to_f16 ? 1 : 0), scale};
+  Tensor out = make_tensor(x.context_ptr(), {rows, ld},
+                           (x16 || to_f16) ? DType::Float16 : DType::Float32, false);
+  out.context().dispatch("repad", {x.buffer().get(), out.buffer().get()}, &pc, sizeof(pc),
+                         ceildiv(static_cast<std::uint32_t>(cols / (x16 ? 8 : 4)), 256u),
+                         static_cast<std::uint32_t>(rows), 1u, 1u << 1);
+  return out;
+}
+
+// fp16 copy of x with row stride ld, cached on x like fp16_operand().
+Tensor fp16_operand_ld(const Tensor& x, std::int64_t ld) {
+  if (ld == x.shape()[1]) return fp16_operand(x, 1.0f);
+  if (x.dtype() == DType::Float16) return repad(x, ld, true);
+  const std::uint64_t version = x.buffer()->version();
+  Tensor cached = x.fp16_cache();
+  if (g_fp16_cache && cached.valid() && x.fp16_cache_version() == version &&
+      cached.shape()[1] == ld) {
+    ++g_fp16_cache_hits;
+    return cached;
+  }
+  Tensor copy = repad(x, ld, true);
+  if (g_fp16_cache) {
+    ++g_fp16_cache_misses;
+    x.set_fp16_cache(copy, version);
+  }
+  return copy;
+}
+
+// A [M, lda] @ B^T [N, ldb] for M <= 1024 rows (prefill), fp16 in, fp32 out. Picks between the
+// 128-row gemm_ql0t tile and the 32-row matmul_f16p32t tile by padded row count, then splits K
+// until the workgroups cover the 36 CUs. Needs N % 64 == 0 and K % 32 == 0.
+Tensor gemm_rows(const Tensor& a16, const Tensor& b16, std::int64_t M, std::int64_t N,
+                 std::int64_t K, std::int64_t lda, std::int64_t ldb) {
+  const std::int64_t r32 = (M + 31) / 32, r128 = (M + 127) / 128, gx = N / 64;
+  // Measured cost per padded row: the 32-row kernel is ~1.75x slower on wide outputs and
+  // ~1.3x on narrow ones, where the 128-row tile cannot fill the GPU.
+  const bool small = static_cast<double>(r32 * 32) * (N <= 1536 ? 1.3 : 1.75) <=
+                     static_cast<double>(r128 * 128);
+  const std::int64_t tiles = gx * (small ? r32 : r128);
+  const std::int64_t target = small ? 144 : 96;
+  std::int64_t splits = std::clamp<std::int64_t>((target + tiles - 1) / tiles, 1,
+                                                 std::max<std::int64_t>(1, std::min<std::int64_t>(16, K / 256)));
+  std::int64_t ks = 0;
+  if (small && splits > 1) {
+    ks = ((K + splits - 1) / splits + 31) / 32 * 32;
+    splits = (K + ks - 1) / ks;
+  }
+  Tensor out = splits > 1
+                   ? make_tensor(a16.context_ptr(), {splits, M * N}, DType::Float32, false)
+                   : make_tensor(a16.context_ptr(), {M, N}, DType::Float32, false);
+  const Buffer* ab = a16.buffer().get();
+  const Buffer* bb = b16.buffer().get();
+  const Buffer* ob = out.buffer().get();
+  if (small) {
+    MatmulF16Push pc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), 0, 1, 1.0f,
+                     0, 0, static_cast<int>(M * N), splits > 1 ? static_cast<int>(ks) : 0,
+                     static_cast<int>(lda), static_cast<int>(ldb)};
+    out.context().dispatch("matmul_f16p32t", {ab, bb, ob}, &pc, sizeof(pc),
+                           static_cast<std::uint32_t>(gx), static_cast<std::uint32_t>(r32),
+                           static_cast<std::uint32_t>(splits), 1u << 2);
+  } else {
+    struct {
+      int M, N, K, lda, transB;
+      float alpha;
+      int ksplit, ldb, strideC, has_bias, R;
+      float lscale;
+      int ls_n, ls_r, ldx, lmode, seg1, seg2, has_res, store_gu;
+      float oscale;
+    } pc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K), static_cast<int>(lda), 1,
+         1.0f, splits > 1 ? static_cast<int>(splits) : 0, static_cast<int>(ldb),
+         static_cast<int>(M * N), 0, 0, 0.0f, 1, 1, 0, 0, 0, 0, 0, 0, 1.0f};
+    out.context().dispatch("gemm_ql0t", {ab, bb, ob, ob, ob, ob, ob, ob, ob}, &pc, sizeof(pc),
+                           static_cast<std::uint32_t>(gx), static_cast<std::uint32_t>(r128),
+                           static_cast<std::uint32_t>(splits), 1u << 2);
+  }
+  return splits > 1 ? reshape(sum_rows(out), {M, N}) : out;
 }
 
 bool use_fp16_matmul(std::int64_t M, std::int64_t N, std::int64_t K) {
@@ -658,6 +754,12 @@ Tensor matmul_raw(const Tensor& a, const Tensor& b, bool trans_a, bool trans_b, 
     // it is loss-scaled before the cast and unscaled by alpha in the epilogue.
     const float sa = grad_arg == 1 ? g_fp16_grad_scale : 1.0f;
     const float sb = grad_arg == 2 ? g_fp16_grad_scale : 1.0f;
+    // Short batches over a wide power-of-two weight (prefill): break up the row stride.
+    const std::int64_t ld = padded_ld(K, 2);
+    if (ld != K && !rg && grad_arg == 0 && !trans_a && trans_b && M >= 2 && M <= 128 &&
+        N % 64 == 0 && (N > 1024 || K > 1024)) {
+      return gemm_rows(fp16_operand_ld(a, ld), fp16_operand_ld(b, ld), M, N, K, ld, ld);
+    }
     Tensor a16 = fp16_operand(a, sa);
     Tensor b16 = fp16_operand(b, sb);
     const std::string kind = g_matmul_precision.rfind("fp16p", 0) == 0 ? g_matmul_precision
@@ -691,8 +793,20 @@ Tensor matmul_raw(const Tensor& a, const Tensor& b, bool trans_a, bool trans_b, 
     MatmulPush pc{static_cast<int>(M), static_cast<int>(N), static_cast<int>(K),
                   trans_a ? 1 : 0, trans_b ? 1 : 0};
     const MatmulKernel kernel = matmul_kernel(M, N);
+    Tensor pa = a, pb = b;
+    const std::int64_t ld = padded_ld(K, 4);
+    if (ld != K && (kernel.tile == 64u || kernel.tile == 128u)) {
+      if (!trans_a) {
+        pa = repad(a, ld, false);
+        pc.lda = static_cast<int>(ld);
+      }
+      if (trans_b) {
+        pb = repad(b, ld, false);
+        pc.ldb = static_cast<int>(ld);
+      }
+    }
     out.context().dispatch(kernel.shader,
-                           {a.buffer().get(), b.buffer().get(), out.buffer().get()}, &pc,
+                           {pa.buffer().get(), pb.buffer().get(), out.buffer().get()}, &pc,
                            sizeof(pc), ceildiv(static_cast<std::uint32_t>(N), kernel.tile),
                            ceildiv(static_cast<std::uint32_t>(M), kernel.tile));
   }
@@ -1890,9 +2004,9 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
     Tensor y = matmul(a, w, false, true);
     return bias ? bias_add(y, *bias) : y;
   }
-  // Fast prefill path (M >= 16, N >= 64): dequantize quantized weights once into a pooled FP16
+  // Fast prefill path (M > 8, N >= 64): dequantize quantized weights once into a pooled FP16
   // buffer and run our ~9-10 TFLOP/s packed-FP16 GEMM (instead of re-reading weights M times).
-  if (M >= 16 && N >= 64 && (ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14)) {
+  if (M > 8 && N >= 64 && (ggml_type == 8 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14)) {
     const char* dq_shader = nullptr;
     std::uint32_t gx = 0;
     if (ggml_type == 8) {
@@ -1912,12 +2026,16 @@ Tensor matmul_gguf(const Tensor& a, const Tensor& w, std::int64_t N, std::int64_
       dq_shader = "dequant_q6k_f16";
       gx = static_cast<std::uint32_t>(K / 256);
     }
-    Tensor w16 = make_tensor(a.context_ptr(), {N, K}, DType::Float16, false);
-    struct DqPush { int N, K; } dqp{static_cast<int>(N), static_cast<int>(K)};
+    const bool rows_ok = N % 64 == 0;
+    const std::int64_t ld = rows_ok ? padded_ld(K, 2) : K;
+    Tensor w16 = make_tensor(a.context_ptr(), {N, ld}, DType::Float16, false);
+    struct DqPush { int N, K, ld; } dqp{static_cast<int>(N), static_cast<int>(K),
+                                        static_cast<int>(ld)};
     w16.context().dispatch(dq_shader, {w.buffer().get(), w16.buffer().get()}, &dqp, sizeof(dqp),
                            gx, static_cast<std::uint32_t>(N), 1u, 1u << 1);
-    Tensor a16 = fp16_operand(a, 1.0f);
-    Tensor y = matmul_f16_kernel(a16, w16, M, N, K, false, true, 1.0f, "fp16p", false);
+    Tensor y = rows_ok ? gemm_rows(fp16_operand_ld(a, ld), w16, M, N, K, ld, ld)
+                       : matmul_f16_kernel(fp16_operand(a, 1.0f), w16, M, N, K, false, true, 1.0f,
+                                           "fp16p", false);
     return bias ? bias_add(y, *bias) : y;
   }
   if (M >= 2 && M <= 8 && (K % 256) == 0 &&
@@ -2002,6 +2120,14 @@ Tensor attn_kv(const Tensor& q, const Tensor& k_cache, const Tensor& v_cache, in
     int T, H, kv_heads, D, pos0;
     float scale;
   } pc{T, heads, kv_heads, head_dim, pos0, scale};
+  if (head_dim == 128 && T >= 48) {
+    out.context().dispatch("attn_kv_flash",
+                           {q.buffer().get(), k_cache.buffer().get(), v_cache.buffer().get(),
+                            out.buffer().get()},
+                           &pc, sizeof(pc), ceildiv(static_cast<std::uint32_t>(T), 64u),
+                           static_cast<std::uint32_t>(heads), 1u, 1u << 3);
+    return out;
+  }
   out.context().dispatch("attn_kv",
                          {q.buffer().get(), k_cache.buffer().get(), v_cache.buffer().get(),
                           out.buffer().get()},

@@ -172,8 +172,28 @@ class Qwen35GGUFModel(GGUFModel):
     def _fast(self) -> bool:
         return self._runner is not None and not self._has_lora
 
+    # DeltaNet state is recurrent, so it cannot be rewound to an arbitrary position: keep one GPU
+    # snapshot taken right after the last prompt and reuse it when the next prompt extends it.
+    def _reuse_prefix(self, ids: Sequence[int]) -> int:
+        n = len(self._prefix_ids)
+        if self._fast() and 0 < n < len(ids) and list(ids[:n]) == self._prefix_ids:
+            self._runner.restore_state()
+            self.pos = n
+            return n
+        self.reset_cache()
+        return 0
+
+    def _remember_prompt(self, ids: Sequence[int]) -> None:
+        if self._fast():
+            self._runner.snapshot_state()
+            self._prefix_ids = list(ids)
+
+    def _remember_output(self, out: Sequence[int]) -> None:
+        pass
+
     def reset_cache(self) -> None:
         self.pos = 0
+        self._prefix_ids = ()
         if self._runner is not None:
             self._runner.reset_state()  # zero conv/SSM state in place (runner holds the buffers)
         else:

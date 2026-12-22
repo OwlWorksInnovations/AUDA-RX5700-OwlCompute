@@ -21,6 +21,8 @@ layout(push_constant) uniform Push {
     int strideA;
     int strideB;
     int strideC;
+    int lda;  // row stride of A [M,K] (0 = K)
+    int ldb;  // row stride of B^T [N,K] (0 = K)
 } pc;
 
 const int BM = 64;
@@ -41,6 +43,8 @@ void main() {
     offA = int(gl_WorkGroupID.z) * pc.strideA;
     offB = int(gl_WorkGroupID.z) * pc.strideB;
     offC = int(gl_WorkGroupID.z) * pc.strideC;
+    const int lda = pc.lda > 0 ? pc.lda : pc.K;
+    const int ldb = pc.ldb > 0 ? pc.ldb : pc.K;
     const int tx = int(gl_LocalInvocationID.x);
     const int ty = int(gl_LocalInvocationID.y);
     const int tid = ty * 16 + tx;
@@ -62,7 +66,7 @@ void main() {
             const int global_k = k0 + kk;
             float v = 0.0;
             if (global_r < pc.M && global_k < pc.K) {
-                v = pc.transA == 0 ? a[offA + global_r * pc.K + global_k]
+                v = pc.transA == 0 ? a[offA + global_r * lda + global_k]
                                    : a[offA + global_k * pc.M + global_r];
             }
             tile_a[r][kk] = v;
@@ -77,7 +81,7 @@ void main() {
             float v = 0.0;
             if (global_k < pc.K && global_col < pc.N) {
                 v = pc.transB == 0 ? b[offB + global_k * pc.N + global_col]
-                                   : b[offB + global_col * pc.K + global_k];
+                                   : b[offB + global_col * ldb + global_k];
             }
             tile_b[kk][col] = v;
         }

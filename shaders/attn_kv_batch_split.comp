@@ -1,0 +1,73 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : require
+// Split-K causal attention for small B*T (head_dim 64) with 2x KV prefetch.
+// Grid: (splits, H, B*T), local_size = (32, 4, 1).
+// Writes PartO [B*T, splits, H, 64] (as vec2) and PartML [B*T, splits, H] (as vec2(m, l)).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QKV { vec2 qkv[]; };
+layout(std430, binding = 1) readonly buffer Slot { int slot[]; };
+layout(std430, binding = 2) readonly buffer KC { uint kc[]; };
+layout(std430, binding = 3) readonly buffer VC { uint vc[]; };
+layout(std430, binding = 4) writeonly buffer PartO { vec2 po[]; };
+layout(std430, binding = 5) writeonly buffer PartML { vec2 pml[]; };
+layout(std430, binding = 6) readonly buffer Pos { int pos[]; };
+layout(std430, binding = 7) readonly buffer QKVB { vec2 qkvb[]; };
+
+layout(push_constant) uniform Push {
+    int T, C, S, has_bias, splits, H;
+} pc;
+
+shared float sm[4];
+shared float sl[4];
+shared vec2 so[4][33];
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x), wy = int(gl_LocalInvocationID.y);
+    const int sp = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y), row = int(gl_WorkGroupID.z);
+    const int hc = pc.C >> 1;
+    const int b = row / pc.T;
+    const int t = row - b * pc.T;
+    const int kend = pos[b] + t + 1;
+    const int base = slot[b] * pc.S * hc + h * 32 + lane;
+    const int stride = pc.splits * 4;
+    vec2 q = qkv[row * 3 * hc + h * 32 + lane];
+    if (pc.has_bias != 0) q += qkvb[h * 32 + lane];
+    q *= (0.125 * 1.4426950408889634);
+
+    float m = -1e30, l = 0.0;
+    vec2 acc = vec2(0.0);
+    int k = sp * 4 + wy;
+    if (k < kend) {
+        uint kw = kc[base + k * hc];
+        uint vw = vc[base + k * hc];
+        for (; k + stride < kend; k += stride) {
+            const uint nkw = kc[base + (k + stride) * hc];
+            const uint nvw = vc[base + (k + stride) * hc];
+            const float s = subgroupClusteredAdd(dot(q, unpackHalf2x16(kw)), 32);
+            const float n = max(m, s), c = exp2(m - n), w = exp2(s - n);
+            l = l * c + w;
+            acc = acc * c + unpackHalf2x16(vw) * w;
+            m = n;
+            kw = nkw;
+            vw = nvw;
+        }
+        const float s = subgroupClusteredAdd(dot(q, unpackHalf2x16(kw)), 32);
+        const float n = max(m, s), c = exp2(m - n), w = exp2(s - n);
+        l = l * c + w;
+        acc = acc * c + unpackHalf2x16(vw) * w;
+        m = n;
+    }
+    if (lane == 0) { sm[wy] = m; sl[wy] = l; }
+    so[wy][lane] = acc;
+    barrier();
+    if (wy == 0) {
+        const float a = max(max(sm[0], sm[1]), max(sm[2], sm[3]));
+        const vec4 w = exp2(vec4(sm[0], sm[1], sm[2], sm[3]) - a);
+        const float l_all = dot(w, vec4(sl[0], sl[1], sl[2], sl[3]));
+        const vec2 o_all = so[0][lane] * w.x + so[1][lane] * w.y + so[2][lane] * w.z + so[3][lane] * w.w;
+        const int out_sh = (row * pc.splits + sp) * pc.H + h;
+        po[out_sh * 32 + lane] = o_all;
+        if (lane == 0) pml[out_sh] = vec2(a, l_all);
+    }
+}

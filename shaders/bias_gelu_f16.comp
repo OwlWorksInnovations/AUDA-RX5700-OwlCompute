@@ -1,0 +1,32 @@
+#version 450
+// Fused bias_add + GELU (tanh approx, RDNA1-safe clamp) + optional cast to fp16.
+// x [rows, cols] fp32, bias [cols] fp32 -> y_raw (packed fp16 if out_f16 != 0, else fp32).
+// Grid: (ceildiv(rows * (cols / 2), 256), 1, 1), local_size = (256, 1, 1). Requires even cols.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X2 { vec2 x2[]; };
+layout(std430, binding = 1) readonly buffer Bias2 { vec2 b2[]; };
+layout(std430, binding = 2) writeonly buffer YRaw { uint y_raw[]; };
+
+layout(push_constant) uniform Push {
+    int rows, cols, out_f16;
+} pc;
+
+vec2 gelu2(vec2 v) {
+    const vec2 u = clamp(0.7978845608028654 * (v + 0.044715 * v * v * v), vec2(-16.0), vec2(16.0));
+    return 0.5 * v * (1.0 + tanh(u));
+}
+
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    const int hc = pc.cols >> 1;
+    if (idx >= pc.rows * hc) return;
+    const int col2 = idx % hc;
+    const vec2 o = gelu2(x2[idx] + b2[col2]);
+    if (pc.out_f16 != 0) {
+        y_raw[idx] = packHalf2x16(o);
+    } else {
+        y_raw[idx * 2] = floatBitsToUint(o.x);
+        y_raw[idx * 2 + 1] = floatBitsToUint(o.y);
+    }
+}

@@ -1,0 +1,44 @@
+#version 450
+// Fused activations with 2D grid support:
+// op 0: SiLU  -> x / (1 + exp(-x))
+// op 1: GELU (exact erf) -> 0.5 * x * (1 + erf(x * 0.7071067811865475))
+// op 2: Snake -> x + sin(x * alpha[c])^2 * inv_beta[c]  (for [B, C, L], c = (i / L) % C)
+// Grid: (min(groups, 65280), ceildiv(groups, 65280), 1), local_size = (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Alpha { float alpha[]; };
+layout(std430, binding = 2) readonly buffer InvBeta { float inv_beta[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int n, op, C, L, a_stride, b_stride;
+} pc;
+
+float erf_(float v) {
+    const float z = abs(v), t = 1.0 / (1.0 + 0.5 * z);
+    const float r = t * exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 +
+        t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 +
+        t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))));
+    return v >= 0.0 ? 1.0 - r : r - 1.0;
+}
+
+void main() {
+    const int i = int(gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x) +
+                  int(gl_WorkGroupID.y) * 65280 * 256;
+    if (i >= pc.n) return;
+    const float v = x[i];
+    float o;
+    if (pc.op == 0) {
+        o = v / (1.0 + exp(-v));
+    } else if (pc.op == 1) {
+        const float u = v * 0.7071067811865475;
+        const float e = abs(u) > 9.0 ? sign(u) : erf_(u);
+        o = 0.5 * v * (1.0 + e);
+    } else {
+        const int c = (i / pc.L) % pc.C;
+        const float s = sin(v * alpha[c * pc.a_stride]);
+        o = fma(s * s, inv_beta[c * pc.b_stride], v);
+    }
+    y[i] = o;
+}

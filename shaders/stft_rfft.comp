@@ -1,0 +1,88 @@
+#version 450
+// GPU STFT (windowed RFFT/FFT):
+// X [B, L] fp32, W [N] fp32 (optional) -> Y [B, n_frames, out_bins, 2] fp32 (real, imag).
+// Grid: (n_frames, B, 1), local_size = (256, 1, 1).
+// Uses in-LDS radix-2 Cooley-Tukey FFT for power-of-2 N <= 2048, DFT fallback otherwise.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) writeonly buffer Y { vec2 y[]; };
+
+layout(push_constant) uniform Push {
+    int L, N, step, n_frames, out_bins, has_win, log2_n;
+} pc;
+
+shared vec2 buf[2048];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int f = int(gl_WorkGroupID.x);
+    const int b = int(gl_WorkGroupID.y);
+    if (f >= pc.n_frames) return;
+
+    const int x_base = b * pc.L + f * pc.step;
+    const int y_base = (b * pc.n_frames + f) * pc.out_bins;
+    const float TWO_PI = 6.28318530717958647692;
+
+    if (pc.log2_n >= 0 && pc.N <= 2048) {
+        // Bit-reversed load into LDS.
+        const int shift = 32 - pc.log2_n;
+        for (int i = tid; i < pc.N; i += 256) {
+            float v = x[x_base + i];
+            if (pc.has_win != 0) v *= w[i];
+            const int r = (pc.log2_n == 0) ? 0 : int(bitfieldReverse(uint(i)) >> uint(shift));
+            buf[r] = vec2(v, 0.0);
+        }
+        barrier();
+
+        // Radix-2 decimation-in-time butterflies.
+        const int half_n = pc.N >> 1;
+        for (int s = 1; s <= pc.log2_n; ++s) {
+            const int m = 1 << s;
+            const int hm = m >> 1;
+            const float ang_step = -TWO_PI / float(m);
+            for (int p = tid; p < half_n; p += 256) {
+                const int blk = p / hm;
+                const int j = p - blk * hm;
+                const int i0 = blk * m + j;
+                const int i1 = i0 + hm;
+                const float ang = ang_step * float(j);
+                const vec2 tw = vec2(cos(ang), sin(ang));
+                const vec2 a = buf[i0];
+                const vec2 bv = buf[i1];
+                const vec2 t = vec2(tw.x * bv.x - tw.y * bv.y, tw.x * bv.y + tw.y * bv.x);
+                buf[i0] = a + t;
+                buf[i1] = a - t;
+            }
+            barrier();
+        }
+
+        for (int k = tid; k < pc.out_bins; k += 256) {
+            y[y_base + k] = buf[k];
+        }
+    } else {
+        // General DFT fallback for non-power-of-2 or N > 2048.
+        const bool use_lds = pc.N <= 2048;
+        if (use_lds) {
+            for (int i = tid; i < pc.N; i += 256) {
+                float v = x[x_base + i];
+                if (pc.has_win != 0) v *= w[i];
+                buf[i] = vec2(v, 0.0);
+            }
+            barrier();
+        }
+        const float base_ang = -TWO_PI / float(pc.N);
+        for (int k = tid; k < pc.out_bins; k += 256) {
+            float re = 0.0, im = 0.0;
+            const float wk = base_ang * float(k);
+            for (int n = 0; n < pc.N; ++n) {
+                const float v = use_lds ? buf[n].x : (x[x_base + n] * (pc.has_win != 0 ? w[n] : 1.0));
+                const float a = wk * float(n);
+                re = fma(v, cos(a), re);
+                im = fma(v, sin(a), im);
+            }
+            y[y_base + k] = vec2(re, im);
+        }
+    }
+}

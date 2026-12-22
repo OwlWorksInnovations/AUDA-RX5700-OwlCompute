@@ -20,11 +20,11 @@ struct GemmPush {
   int M = 0;
   int N = 0;
   int K = 0;
-  int transA = 0;
+  int lda = 0;  // 0 = K
   int transB = 0;
   float alpha = 1.0f;
   int strideA = 0;
-  int strideB = 0;
+  int ldb = 0;  // 0 = K
   int strideC = 0;
   int has_bias = 0;
   int R = 0;
@@ -127,8 +127,8 @@ void gemm(int epi, Context& ctx, const Tensor& a, const Tensor& b, const Tensor*
       {"gemm_ql0n", "gemm_ql0t"}, {"gemm_ql1n", "gemm_ql1t"}, {"gemm_ql2n", "gemm_ql2t"}};
   // The shader has no bounds checks on k or n, no transposed A, and reads the
   // low-rank operands 4 ranks at a time with 16-byte loads.
-  if (pc.K % 32 != 0 || pc.N % 64 != 0 || pc.transA != 0 || pc.M <= 0)
-    throw std::runtime_error("gemm_ql: needs K % 32 == 0, N % 64 == 0, transA == 0");
+  if (pc.K % 32 != 0 || pc.N % 64 != 0 || pc.lda != 0 || pc.M <= 0)
+    throw std::runtime_error("gemm_ql: needs K % 32 == 0, N % 64 == 0, lda == 0");
   if (pc.R % 4 != 0 || pc.ldx % 4 != 0 || (pc.ls_n != 1 && pc.ls_r != 1) ||
       (pc.R > 0 && (pc.ls_n * pc.ls_r) % 4 != 0))
     throw std::runtime_error("gemm_ql: low-rank operands must be 16-byte aligned");

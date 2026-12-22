@@ -1,0 +1,19 @@
+#version 450
+// Phase-split im2col for ConvTranspose1d (dil == 1, stride S > 1):
+// x [C, L] -> col [Q_rows, M * C] where col[r, m * C + c] = x[c, q0 + r - m] (or 0 if out of range).
+// Grid: (ceildiv(Q_rows, 32), ceildiv(C, 8), M). Zero integer divisions, coalesced reads!
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Col { float col[]; };
+layout(push_constant) uniform Push {
+    int Q_rows, C, L, M, q0;
+} pc;
+
+void main() {
+    const int r = int(gl_GlobalInvocationID.x);
+    const int c = int(gl_GlobalInvocationID.y);
+    const int m = int(gl_WorkGroupID.z);
+    if (r >= pc.Q_rows || c >= pc.C || m >= pc.M) return;
+    const int s = pc.q0 + r - m;
+    col[r * (pc.M * pc.C) + m * pc.C + c] = (s >= 0 && s < pc.L) ? x[c * pc.L + s] : 0.0;
+}

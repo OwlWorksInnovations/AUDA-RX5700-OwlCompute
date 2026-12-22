@@ -1,0 +1,48 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Reduce [outer, reduce_len, inner] -> [outer, inner] along middle axis.
+// op: 0 = sum, 1 = max, 2 = L2 (sqrt(sum(x^2))), 3 = mean.
+// Grid: (inner, outer, 1), local_size = (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int outer_n, reduce_len, inner_n, op;
+} pc;
+
+shared float scratch[16];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int inn = int(gl_WorkGroupID.x);
+    const int out_i = int(gl_WorkGroupID.y);
+    if (inn >= pc.inner_n || out_i >= pc.outer_n) return;
+
+    const int base = out_i * pc.reduce_len * pc.inner_n + inn;
+    float acc = (pc.op == 1) ? -3.402823466e+38 : 0.0;
+
+    for (int k = tid; k < pc.reduce_len; k += 256) {
+        const float v = x[base + k * pc.inner_n];
+        if (pc.op == 1) acc = max(acc, v);
+        else if (pc.op == 2) acc = fma(v, v, acc);
+        else acc += v;
+    }
+
+    acc = (pc.op == 1) ? subgroupMax(acc) : subgroupAdd(acc);
+    const int wave = int(gl_SubgroupID);
+    if (gl_SubgroupInvocationID == 0u) scratch[wave] = acc;
+    barrier();
+
+    if (tid == 0) {
+        const int nwaves = int(gl_NumSubgroups);
+        float res = scratch[0];
+        for (int w = 1; w < nwaves; ++w) {
+            res = (pc.op == 1) ? max(res, scratch[w]) : (res + scratch[w]);
+        }
+        if (pc.op == 2) res = sqrt(res);
+        else if (pc.op == 3) res /= float(pc.reduce_len);
+        y[out_i * pc.inner_n + inn] = res;
+    }
+}
