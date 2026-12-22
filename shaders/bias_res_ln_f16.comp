@@ -1,0 +1,138 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Fused optional (h += x + bias) + LayerNorm(h, gamma, beta) -> y (fp16 or fp32).
+// h [rows, cols] fp32 (updated in-place when has_res != 0),
+// x [rows, cols] fp32, bias/gamma/beta [cols] fp32,
+// y_raw: packed fp16 (out_f16 != 0, cols/2 uints/row) or fp32 (out_f16 == 0, cols uints/row).
+// Grid: (rows, 1, 1), local_size = (256, 1, 1). Requires even cols.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer H2 { vec2 h2[]; };
+layout(std430, binding = 1) readonly buffer X2 { vec2 x2[]; };
+layout(std430, binding = 2) readonly buffer Bias2 { vec2 b2[]; };
+layout(std430, binding = 3) readonly buffer Gamma2 { vec2 g2[]; };
+layout(std430, binding = 4) readonly buffer Beta2 { vec2 bt2[]; };
+layout(std430, binding = 5) writeonly buffer YRaw { uint y_raw[]; };
+
+layout(push_constant) uniform Push {
+    int rows, cols, has_res, out_f16;
+    float eps;
+} pc;
+
+shared float scratch[16];
+
+void main() {
+    const int row = int(gl_WorkGroupID.x);
+    const int tid = int(gl_LocalInvocationID.x);
+    if (row >= pc.rows) return;
+
+    const int hc = pc.cols >> 1;
+    const int base = row * hc;
+    const int wave = int(gl_SubgroupID);
+    const int nwaves = int(gl_NumSubgroups);
+
+    if (hc <= 512) {
+        // Fast path (C <= 1024): keep row in registers — read global memory ONCE!
+        vec2 v0 = vec2(0.0), v1 = vec2(0.0);
+        float lsum = 0.0;
+        if (tid < hc) {
+            v0 = h2[base + tid];
+            if (pc.has_res != 0) {
+                v0 += x2[base + tid] + b2[tid];
+                h2[base + tid] = v0;
+            }
+            lsum += v0.x + v0.y;
+        }
+        if (tid + 256 < hc) {
+            v1 = h2[base + tid + 256];
+            if (pc.has_res != 0) {
+                v1 += x2[base + tid + 256] + b2[tid + 256];
+                h2[base + tid + 256] = v1;
+            }
+            lsum += v1.x + v1.y;
+        }
+
+        lsum = subgroupAdd(lsum);
+        if (gl_SubgroupInvocationID == 0u) scratch[wave] = lsum;
+        barrier();
+        float total_sum = 0.0;
+        for (int w = 0; w < nwaves; ++w) total_sum += scratch[w];
+        const float mean = total_sum / float(pc.cols);
+
+        float lvar = 0.0;
+        if (tid < hc) {
+            const vec2 d0 = v0 - mean;
+            lvar += dot(d0, d0);
+        }
+        if (tid + 256 < hc) {
+            const vec2 d1 = v1 - mean;
+            lvar += dot(d1, d1);
+        }
+
+        lvar = subgroupAdd(lvar);
+        if (gl_SubgroupInvocationID == 0u) scratch[wave] = lvar;
+        barrier();
+        float total_var = 0.0;
+        for (int w = 0; w < nwaves; ++w) total_var += scratch[w];
+        const float inv_std = inversesqrt(total_var / float(pc.cols) + pc.eps);
+
+        if (tid < hc) {
+            const vec2 o0 = (v0 - mean) * inv_std * g2[tid] + bt2[tid];
+            if (pc.out_f16 != 0) {
+                y_raw[base + tid] = packHalf2x16(o0);
+            } else {
+                y_raw[(base + tid) * 2] = floatBitsToUint(o0.x);
+                y_raw[(base + tid) * 2 + 1] = floatBitsToUint(o0.y);
+            }
+        }
+        if (tid + 256 < hc) {
+            const vec2 o1 = (v1 - mean) * inv_std * g2[tid + 256] + bt2[tid + 256];
+            if (pc.out_f16 != 0) {
+                y_raw[base + tid + 256] = packHalf2x16(o1);
+            } else {
+                y_raw[(base + tid + 256) * 2] = floatBitsToUint(o1.x);
+                y_raw[(base + tid + 256) * 2 + 1] = floatBitsToUint(o1.y);
+            }
+        }
+        return;
+    }
+
+    // General path for C > 1024.
+    float lsum = 0.0;
+    for (int j = tid; j < hc; j += 256) {
+        vec2 v = h2[base + j];
+        if (pc.has_res != 0) {
+            v += x2[base + j] + b2[j];
+            h2[base + j] = v;
+        }
+        lsum += v.x + v.y;
+    }
+    lsum = subgroupAdd(lsum);
+    if (gl_SubgroupInvocationID == 0u) scratch[wave] = lsum;
+    barrier();
+    float total_sum = 0.0;
+    for (int w = 0; w < nwaves; ++w) total_sum += scratch[w];
+    const float mean = total_sum / float(pc.cols);
+
+    float lvar = 0.0;
+    for (int j = tid; j < hc; j += 256) {
+        const vec2 d = h2[base + j] - mean;
+        lvar += dot(d, d);
+    }
+    lvar = subgroupAdd(lvar);
+    if (gl_SubgroupInvocationID == 0u) scratch[wave] = lvar;
+    barrier();
+    float total_var = 0.0;
+    for (int w = 0; w < nwaves; ++w) total_var += scratch[w];
+    const float inv_std = inversesqrt(total_var / float(pc.cols) + pc.eps);
+
+    for (int j = tid; j < hc; j += 256) {
+        const vec2 o = (h2[base + j] - mean) * inv_std * g2[j] + bt2[j];
+        if (pc.out_f16 != 0) {
+            y_raw[base + j] = packHalf2x16(o);
+        } else {
+            y_raw[(base + j) * 2] = floatBitsToUint(o.x);
+            y_raw[(base + j) * 2 + 1] = floatBitsToUint(o.y);
+        }
+    }
+}

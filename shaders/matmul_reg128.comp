@@ -21,6 +21,8 @@ layout(push_constant) uniform Push {
     int strideA;
     int strideB;
     int strideC;
+    int lda;  // row stride of A [M,K] (0 = K, multiple of 4)
+    int ldb;  // row stride of B^T [N,K] (0 = K, multiple of 4)
 } pc;
 
 const int BM = 128;
@@ -39,18 +41,18 @@ float ld_b(int i) { return b4[i >> 2][i & 3]; }
 
 // Four consecutive elements of a row-major [rows, cols] matrix starting at
 // (r, c0), zero-padded outside the matrix. Uses one vec4 load when aligned.
-vec4 load4a(int r, int c0, int rows, int cols) {
+vec4 load4a(int r, int c0, int rows, int cols, int ld) {
     if (r >= rows) return vec4(0.0);
-    const int base = offA + r * cols + c0;
-    if ((cols & 3) == 0 && (offA & 3) == 0 && c0 + 3 < cols) return a4[base >> 2];
+    const int base = offA + r * ld + c0;
+    if ((ld & 3) == 0 && (offA & 3) == 0 && c0 + 3 < cols) return a4[base >> 2];
     vec4 v = vec4(0.0);
     for (int q = 0; q < 4; ++q) if (c0 + q < cols) v[q] = ld_a(base + q);
     return v;
 }
-vec4 load4b(int r, int c0, int rows, int cols) {
+vec4 load4b(int r, int c0, int rows, int cols, int ld) {
     if (r >= rows) return vec4(0.0);
-    const int base = offB + r * cols + c0;
-    if ((cols & 3) == 0 && (offB & 3) == 0 && c0 + 3 < cols) return b4[base >> 2];
+    const int base = offB + r * ld + c0;
+    if ((ld & 3) == 0 && (offB & 3) == 0 && c0 + 3 < cols) return b4[base >> 2];
     vec4 v = vec4(0.0);
     for (int q = 0; q < 4; ++q) if (c0 + q < cols) v[q] = ld_b(base + q);
     return v;
@@ -61,10 +63,10 @@ vec4 load4b(int r, int c0, int rows, int cols) {
 //   A [M,K]: row tid/2, k (tid&1)*4     A^T [K,M]: k tid/32, m (tid&31)*4
 //   B [K,N]: k tid/32, n (tid&31)*4     B^T [N,K]: n tid/2, k (tid&1)*4
 void fetch(int k0, int tid, int block_row, int block_col, out vec4 ra, out vec4 rb) {
-    ra = pc.transA == 0 ? load4a(block_row + (tid >> 1), k0 + (tid & 1) * 4, pc.M, pc.K)
-                        : load4a(k0 + (tid >> 5), block_row + (tid & 31) * 4, pc.K, pc.M);
-    rb = pc.transB == 0 ? load4b(k0 + (tid >> 5), block_col + (tid & 31) * 4, pc.K, pc.N)
-                        : load4b(block_col + (tid >> 1), k0 + (tid & 1) * 4, pc.N, pc.K);
+    ra = pc.transA == 0 ? load4a(block_row + (tid >> 1), k0 + (tid & 1) * 4, pc.M, pc.K, pc.lda > 0 ? pc.lda : pc.K)
+                        : load4a(k0 + (tid >> 5), block_row + (tid & 31) * 4, pc.K, pc.M, pc.M);
+    rb = pc.transB == 0 ? load4b(k0 + (tid >> 5), block_col + (tid & 31) * 4, pc.K, pc.N, pc.N)
+                        : load4b(block_col + (tid >> 1), k0 + (tid & 1) * 4, pc.N, pc.K, pc.ldb > 0 ? pc.ldb : pc.K);
 }
 
 void stage(int buf, int tid, vec4 ra, vec4 rb) {

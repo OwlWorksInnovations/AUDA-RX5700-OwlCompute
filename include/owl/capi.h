@@ -38,6 +38,8 @@ OWL_API int owl_context_flush(OwlContext* ctx);
 OWL_API int owl_context_submit(OwlContext* ctx);
 // Device memory held in blocks (live + pooled) and the pooled part, in bytes.
 OWL_API int owl_context_memory(OwlContext* ctx, uint64_t* allocated, uint64_t* pooled);
+// Finish recorded work and hand pooled buffers back to the driver until at most keep_bytes are pooled.
+OWL_API int owl_context_trim(OwlContext* ctx, uint64_t keep_bytes);
 // Clear the per-kernel profile (OWL_PROFILE) collected so far.
 OWL_API int owl_context_reset_profile(OwlContext* ctx);
 // Debug/benchmark hook: dispatch an embedded shader by name on n tensors

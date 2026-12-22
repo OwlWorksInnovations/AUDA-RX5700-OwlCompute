@@ -1,0 +1,51 @@
+#version 450
+// Elementwise a (op) b with broadcasting, up to 5 dimensions. A stride of 0 repeats.
+// Fast zero-division path when collapsed to 1D (dims[0..3] == 1).
+// Grid: (min(groups, 65280), ceildiv(groups, 65280), 1), local_size = (256, 1, 1).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Push {
+    int n, op;
+    int dims[5], sa[5], sb[5];
+} pc;
+
+void main() {
+    const int i = int(gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x) +
+                  int(gl_WorkGroupID.y) * 65280 * 256;
+    if (i >= pc.n) return;
+    int ia, ib;
+    if (pc.dims[3] == 1 && pc.dims[2] == 1 && pc.dims[1] == 1 && pc.dims[0] == 1) {
+        ia = i * pc.sa[4];
+        ib = i * pc.sb[4];
+    } else {
+        int r = i;
+        ia = 0;
+        ib = 0;
+        for (int d = 4; d >= 0 && r > 0; --d) {
+            const int q = r / pc.dims[d], m = r - q * pc.dims[d];
+            ia += m * pc.sa[d];
+            ib += m * pc.sb[d];
+            r = q;
+        }
+    }
+    const float u = a[ia], v = b[ib];
+    float o;
+    switch (pc.op) {
+        case 0: o = u + v; break;
+        case 1: o = u - v; break;
+        case 2: o = u * v; break;
+        case 3: o = u / v; break;
+        case 4: o = v == 2.0 ? u * u : pow(u, v); break;
+        case 5: o = u > v ? 1.0 : 0.0; break;   // Greater
+        case 6: o = u >= v ? 1.0 : 0.0; break;  // GreaterOrEqual
+        case 7: o = u == v ? 1.0 : 0.0; break;  // Equal
+        case 8: o = u < v ? 1.0 : 0.0; break;   // Less
+        case 9: o = u <= v ? 1.0 : 0.0; break;  // LessOrEqual
+        case 10: o = min(u, v); break;          // Min
+        case 11: o = max(u, v); break;          // Max
+        default: o = u + v; break;
+    }
+    y[i] = o;
+}

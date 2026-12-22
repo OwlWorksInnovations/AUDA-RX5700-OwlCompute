@@ -1,0 +1,33 @@
+#version 450
+// Strided copy, up to 5 dimensions: transpose, slice, expand, concat, tile and pad.
+// Fast zero-division path when collapsed to 1D (dims[0..3] == 1).
+// Grid: (min(groups, 65280), ceildiv(groups, 65280), 1), local_size = (256, 1, 1).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { uint x[]; };
+layout(std430, binding = 1) writeonly buffer Y { uint y[]; };
+layout(push_constant) uniform Push {
+    int n, src, dst;
+    int dims[5], ss[5], ds[5];
+} pc;
+
+void main() {
+    const int i = int(gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x) +
+                  int(gl_WorkGroupID.y) * 65280 * 256;
+    if (i >= pc.n) return;
+    int s, t;
+    if (pc.dims[3] == 1 && pc.dims[2] == 1 && pc.dims[1] == 1 && pc.dims[0] == 1) {
+        s = pc.src + i * pc.ss[4];
+        t = pc.dst + i * pc.ds[4];
+    } else {
+        int r = i;
+        s = pc.src;
+        t = pc.dst;
+        for (int d = 4; d >= 0 && r > 0; --d) {
+            const int q = r / pc.dims[d], m = r - q * pc.dims[d];
+            s += m * pc.ss[d];
+            t += m * pc.ds[d];
+            r = q;
+        }
+    }
+    y[t] = x[s];
+}

@@ -28,6 +28,8 @@ layout(push_constant) uniform Push {
     int strideB;
     int strideC;
     int ksplit;
+    int lda;  // row stride of A in elements (0 = K, multiple of 8)
+    int ldb;  // row stride of B^T in elements (0 = K, TRANSB only)
 } pc;
 
 const int BM = 32;
@@ -65,16 +67,18 @@ void main() {
     const int ns = (k1 - k0) / BK;
     if (ns <= 0) return;
 
+    const int lda = pc.lda > 0 ? pc.lda : pc.K;
+    const int ldb = pc.ldb > 0 ? pc.ldb : pc.K;
     const int ar = tid >> 2;  // 0..31
     const int aq = tid & 3;   // 0..3
-    int pa = (min(br + ar, pc.M - 1) * pc.K + k0 + 8 * aq) >> 3;
+    int pa = (min(br + ar, pc.M - 1) * lda + k0 + 8 * aq) >> 3;
     const int bn = tid >> 2;  // 0..31
     const int kb = tid >> 4;  // 0..7
     const int bq = tid & 15;  // 0..15
     const int rb = pc.N >> 2; // uvec2 per row of B [K,N]
-    int pb0 = b_kc ? ((bc + bn) * pc.K + k0 + 8 * aq) >> 3
+    int pb0 = b_kc ? ((bc + bn) * ldb + k0 + 8 * aq) >> 3
                    : ((k0 + 2 * kb) * pc.N + bc + 4 * bq) >> 2;
-    int pb1 = b_kc ? ((bc + 32 + bn) * pc.K + k0 + 8 * aq) >> 3
+    int pb1 = b_kc ? ((bc + 32 + bn) * ldb + k0 + 8 * aq) >> 3
                    : pb0 + 16 * rb;
     const int sb = b_kc ? BK / 8 : 32 * rb;
 

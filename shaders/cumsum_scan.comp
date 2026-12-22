@@ -1,0 +1,53 @@
+#version 450
+// Block-parallel inclusive prefix sum along the last axis of [outer, L] fp32.
+// Each workgroup scans 1024 elements (256 threads x 4 elements) and optionally writes block sum.
+// Grid: (ceildiv(L, 1024), outer, 1), local_size = (256, 1, 1).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(std430, binding = 2) writeonly buffer BlockSums { float bsums[]; };
+
+layout(push_constant) uniform Push {
+    int L, n_blocks, write_sums;
+} pc;
+
+shared float sdata[256];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int blk = int(gl_WorkGroupID.x);
+    const int row = int(gl_WorkGroupID.y);
+    const int base = row * pc.L + blk * 1024 + tid * 4;
+    const int lim = row * pc.L + pc.L;
+
+    float v0 = (base + 0 < lim) ? x[base + 0] : 0.0;
+    float v1 = (base + 1 < lim) ? x[base + 1] : 0.0;
+    float v2 = (base + 2 < lim) ? x[base + 2] : 0.0;
+    float v3 = (base + 3 < lim) ? x[base + 3] : 0.0;
+
+    v1 += v0;
+    v2 += v1;
+    v3 += v2;
+
+    sdata[tid] = v3;
+    barrier();
+
+    // Hillis-Steele inclusive scan across 256 threads in LDS.
+    for (int off = 1; off < 256; off <<= 1) {
+        const float val = (tid >= off) ? sdata[tid - off] : 0.0;
+        barrier();
+        sdata[tid] += val;
+        barrier();
+    }
+
+    const float pre = (tid > 0) ? sdata[tid - 1] : 0.0;
+    if (base + 0 < lim) y[base + 0] = v0 + pre;
+    if (base + 1 < lim) y[base + 1] = v1 + pre;
+    if (base + 2 < lim) y[base + 2] = v2 + pre;
+    if (base + 3 < lim) y[base + 3] = v3 + pre;
+
+    if (pc.write_sums != 0 && tid == 255) {
+        bsums[row * pc.n_blocks + blk] = sdata[255];
+    }
+}

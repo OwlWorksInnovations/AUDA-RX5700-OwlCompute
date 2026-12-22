@@ -13,6 +13,7 @@ layout(std430, binding = 1) writeonly buffer Out4 { uvec2 o4[]; };
 layout(push_constant) uniform Push {
     int N;
     int K;
+    int ld;  // output row stride in elements (>= K)
 } pc;
 
 void main() {
@@ -52,7 +53,7 @@ void main() {
         packHalf2x16(vec2(fma(d1, float(b0 >> 4), min1), fma(d1, float(b1 >> 4), min1))),
         packHalf2x16(vec2(fma(d1, float(b2 >> 4), min1), fma(d1, float(b3 >> 4), min1))));
 
-    const uint out_base = ((row * nb + b) << 6) + ch * 16u;
+    const uint out_base = ((row * uint(pc.ld)) >> 2) + (b << 6) + ch * 16u;
     o4[out_base + j4]      = vlo;
     o4[out_base + 8u + j4] = vhi;
 }

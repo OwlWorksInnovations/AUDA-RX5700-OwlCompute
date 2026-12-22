@@ -487,6 +487,23 @@ Recent multi-model RX 5700 GGUF benchmarks (128-token prefill + 64-token GPU-cha
 | **Qwen3.5-2B** (24L hybrid 18 DeltaNet + 6 Attn, H=2048, vocab=248K, 1.70 GiB) | **93.6 ms (1,367.3 tok/s)** | **307.3 ms (208.3 tok/s)** |
 | **Qwen3-8B** (36L, H=4096, heads=32/8, 5.75 GiB) | **325.8 ms (392.9 tok/s)** | **1,038.9 ms (61.6 tok/s)** |
 
+**Row-stride aliasing (2026-12-22).** Matrix rows a multiple of 2 KiB apart (any power-of-two width,
+e.g. Qwen3.5's H=2048) land on the same memory channels / cache sets, and a GEMM walking them in
+parallel loses up to 3.6x. The GEMM kernels now take row strides (`lda` / `ldb`), and the dequant,
+cast and `repad` passes write rows 32 elements wider. Same machine, before -> after:
+
+| Path | Before | After |
+|---|---:|---:|
+| FP32 `A @ B^T`, 1024 / 2048 / 4096 square | 975 / 1362 / 3440 GFLOP/s | 3490 / 4594 / 5698 GFLOP/s |
+| Qwen3.5-2B prefill, 32 / 128 / 1024 tokens | 75.9 / 97.7 / 471 ms | 31.9 / 61.6 / 400 ms |
+| Qwen2.5-1.5B prefill, 32 / 128 / 1024 tokens | 46.8 / 52.0 / 409 ms | 34.5 / 53.0 / 336 ms |
+| Decode with `temperature=0.7`, Qwen2.5 / Qwen3.5 | 53.6 / 54.1 tok/s | 184 / 145 tok/s |
+| Model load, Qwen2.5-1.5B Q4_K_M | 2.23 s | 0.92 s |
+
+Short prompts also use the 32-row GEMM tile, long ones `attn_kv_flash` (head_dim 128), and
+`generate()` reuses the KV cache for the part of a prompt it has already seen (Qwen3.5: only when the
+new prompt extends the previous one, since its DeltaNet state cannot be rewound).
+
 Additional GGUF runner capabilities & measured throughput:
 - **Fused C++ runner LoRA (`lora_vec_a`, `lora_vec_b_add`)**: attaches PEFT or `.gguf` LoRA adapters directly inside `OwlGGUFRunner` and `OwlQwen35Runner` (both decode & prefill, instead of falling back to Python): **154.9 tok/s** on `Qwen2.5-1.5B` and **149.8 tok/s** on `Qwen3.5-2B` with rank-16 adapters active on all projections (`greedy_eq=True`).
 - **Lossless greedy speculative decoding (`python/owlcompute/speculative.py`, `--speculative` / `--draft`)**: batch verification (`owl_gguf_verify_batch`, `owl_qwen35_verify_batch` + DeltaNet `conv_state`/`ssm_state` GPU snapshot/restore) powered by shared-weight `M=2..8` batch quantized kernels (`matmul_q4k_batch`, `matmul_q5k_batch`, `matmul_q6k_batch`). On structured JSON generation (`tests/test_speculative.py`), reaches **272.5 tok/s** (`Qwen2.5-1.5B`, 80.6% acceptance), **215.7 tok/s** (`Qwen3.5-2B`, 83.3% acceptance), and **83.9 tok/s** (`Qwen3-8B`, 80.3% acceptance) with 100% exact greedy token parity.
@@ -515,6 +532,34 @@ Key RDNA1 decode optimizations:
   lets `wq`/`wk`/`wv` overlap with zero barriers, removes staging-buffer fence
   waits, and chains `argmax → embedding_q4k` directly on the GPU with
   non-blocking ring submits to eliminate Windows WDDM inter-token idle gaps.
+
+## Text to speech: Chatterbox Turbo
+
+`python/owlcompute/chatterbox.py` runs the ONNX export of Chatterbox Turbo: text in,
+24 kHz speech in the voice of a reference recording out. It needs `onnxruntime` and
+`tokenizers` for the small parts that stay on the CPU (text embedding and the one-off
+analysis of the reference).
+
+```bat
+python examples\run_chatterbox.py <model folder> reference.wav "First line." "Second line." --out spoken
+python tests\test_chatterbox_gpu.py <model folder>\onnx
+```
+
+- **Speech tokens** (`SpeechLM`): a GPT-2 style model with FP16 weights and one key/value
+  cache row per line, so lines with equal prompt length are decoded together
+  (`attn_kv_batch`, `kv_write_batch`). 26.5 ms per step for 40 lines (1509 tokens/s),
+  16.9 ms for one.
+- **Sound** (`onnx_run.Runner`): walks the decoder's ONNX graph. Float work runs on the
+  GPU (`nd_binary`, `nd_unary`, `nd_copy`, `im2col1d` + matmul for convolutions,
+  `mha_bias`), shape arithmetic in NumPy. An operation without a kernel falls back to
+  NumPy and is counted in `Runner.fallbacks`. 4.1 s of speech takes 1.3 s in FP32.
+  Against the NumPy path with the same noise: 84.7 dB SNR in FP32, 23.5 dB in `fp16p`.
+
+Where the time goes, for whoever optimises it: the decoder runs one line at a time;
+about 40% of its time is `mha_bias`, which is FP32 and grows with the square of the
+length; the source-filter and STFT steps still fall back to the CPU and cost a
+download and upload each. Call `Context.trim()` between inputs of very different
+lengths, because pooled buffers are only reused at matching sizes.
 
 ## Correctness
 

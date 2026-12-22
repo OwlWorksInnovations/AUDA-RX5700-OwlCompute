@@ -120,8 +120,17 @@ set(OWL_SHADERS
   qk_norm_inplace
   kv_cache_write
   attn_kv
+  attn_kv_flash
   attn_kv_split
   attn_kv_reduce
+  attn_kv_batch
+  attn_kv_batch_split
+  attn_kv_batch_reduce
+  kv_write_batch
+  bias_res_ln_f16
+  bias_gelu_f16
+  embed_wpe_ln_f16
+  repad
   add_rmsnorm
   embedding_q4k
   embedding_q6k
@@ -132,6 +141,22 @@ set(OWL_SHADERS
   maxpool2d
   upsample2d
   concat2
+  im2col1d
+  im2col1d_tphase
+  col2out_tphase
+  transpose_bias_2d
+  conv1d_group
+  mha_bias
+  stft_rfft
+  pad_nd
+  cumsum_scan
+  cumsum_add
+  where_nd
+  reduce_nd
+  act_fused
+  nd_binary
+  nd_copy
+  nd_unary
   dwconv2d_nhwc_f16
   maxpool2d_nhwc_f16
   upsample2d_nhwc_f16
@@ -201,6 +226,10 @@ set(OWL_SHADER_VARIANTS
   "conv1x1_nhwc_64x64|conv2d_nhwc_f16|BM=64,BN=64,K1X1=1"
   "conv1x1_nhwc_64x32|conv2d_nhwc_f16|BM=64,BN=32,K1X1=1"
   "conv1x1_nhwc_32x32|conv2d_nhwc_f16|BM=32,BN=32,K1X1=1"
+  "mha_bias_flash_f32|mha_bias_flash|FP16_MMA=0"
+  "mha_bias_flash_f16|mha_bias_flash|FP16_MMA=1"
+  "conv1d_implicit_f32|conv1d_implicit|FP16_MMA=0"
+  "conv1d_implicit_f16|conv1d_implicit|FP16_MMA=1"
 )
 foreach(variant ${OWL_SHADER_VARIANTS})
   string(REPLACE "|" ";" parts "${variant}")

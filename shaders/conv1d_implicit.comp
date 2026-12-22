@@ -1,0 +1,146 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#if FP16_MMA
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+// Implicit-GEMM direct 1-D convolution (group == 1) with fused bias:
+// X [B, C_in, L] fp32, W [K, C_in, C_out] fp32, Bias [C_out] fp32 -> Y [B, C_out, out_len] fp32.
+// Zero im2col buffer, zero output transpose, double-buffered LDS, 100% coalesced X/W/Y.
+// Grid: (ceildiv(out_len, 64), ceildiv(C_out, 64), B), local_size = (16, 16, 1).
+// Compile with -DFP16_MMA=0 (exact fp32) or -DFP16_MMA=1 (packed f16vec2 FMAs, fp32 accum).
+#ifndef FP16_MMA
+#define FP16_MMA 0
+#endif
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+    int C_in, L, C_out, out_len, K, stride, dil, pad0, has_bias;
+} pc;
+
+shared float x_lds[2][16][65];  // 8.32 KB
+shared float w_lds[2][16][65];  // 8.32 KB
+
+void main() {
+    const int tx = int(gl_LocalInvocationID.x);  // 0..15 (time sub-tile)
+    const int ty = int(gl_LocalInvocationID.y);  // 0..15 (channel sub-tile)
+    const int tid = ty * 16 + tx;                // 0..255
+    const int t0 = int(gl_WorkGroupID.x) * 64;
+    const int n0 = int(gl_WorkGroupID.y) * 64;
+    const int b = int(gl_WorkGroupID.z);
+    if (t0 >= pc.out_len || n0 >= pc.C_out) return;
+
+    const int lc = tid >> 6;   // 0..3
+    const int lt = tid & 63;   // 0..63 (coalesced along time and C_out!)
+    const int gt = t0 + lt;
+    const int gn = n0 + lt;
+    const bool valid_t = gt < pc.out_len;
+    const bool valid_n = gn < pc.C_out;
+    const int x_b = b * pc.C_in * pc.L;
+
+    const int n_ctiles = (pc.C_in + 15) >> 4;
+    const int total_steps = pc.K * n_ctiles;
+
+    vec4 acc[4];
+    [[unroll]] for (int i = 0; i < 4; ++i) acc[i] = vec4(0.0);
+
+    // Prefetch step 0 (k=0, ct=0) into buffer 0.
+    {
+        const int s = gt * pc.stride - pc.pad0;
+        const bool in_x = valid_t && s >= 0 && s < pc.L;
+        [[unroll]] for (int u = 0; u < 4; ++u) {
+            const int c = lc + 4 * u;
+            x_lds[0][c][lt] = (in_x && c < pc.C_in) ? x[x_b + c * pc.L + s] : 0.0;
+            w_lds[0][c][lt] = (valid_n && c < pc.C_in) ? w[c * pc.C_out + gn] : 0.0;
+        }
+    }
+    barrier();
+
+    int buf = 0;
+    for (int step = 0; step < total_steps; ++step) {
+        const int next_step = step + 1;
+        float rx[4], rw[4];
+        if (next_step < total_steps) {
+            const int nk = next_step / n_ctiles;
+            const int nct = next_step - nk * n_ctiles;
+            const int nc0 = nct * 16;
+            const int ns = gt * pc.stride + nk * pc.dil - pc.pad0;
+            const bool in_x = valid_t && ns >= 0 && ns < pc.L;
+            const int wk_base = nk * pc.C_in * pc.C_out;
+            [[unroll]] for (int u = 0; u < 4; ++u) {
+                const int gc = nc0 + lc + 4 * u;
+                rx[u] = (in_x && gc < pc.C_in) ? x[x_b + gc * pc.L + ns] : 0.0;
+                rw[u] = (valid_n && gc < pc.C_in) ? w[wk_base + gc * pc.C_out + gn] : 0.0;
+            }
+        }
+
+#if FP16_MMA
+        uint p_acc[4][4];
+        [[unroll]] for (int i = 0; i < 4; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j) p_acc[i][j] = 0u;
+        for (int c = 0; c < 16; c += 2) {
+            f16vec2 wv[4], xv[4];
+            [[unroll]] for (int i = 0; i < 4; ++i) {
+                const int ni = ty + 16 * i;
+                wv[i] = f16vec2(float16_t(w_lds[buf][c][ni]), float16_t(w_lds[buf][c + 1][ni]));
+            }
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const int tj = tx + 16 * j;
+                xv[j] = f16vec2(float16_t(x_lds[buf][c][tj]), float16_t(x_lds[buf][c + 1][tj]));
+            }
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                [[unroll]] for (int j = 0; j < 4; ++j)
+                    p_acc[i][j] = packFloat2x16(fma(wv[i], xv[j], unpackFloat2x16(p_acc[i][j])));
+        }
+        [[unroll]] for (int i = 0; i < 4; ++i)
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const vec2 v = vec2(unpackFloat2x16(p_acc[i][j]));
+                acc[i][j] += v.x + v.y;
+            }
+#else
+        for (int c = 0; c < 16; ++c) {
+            const vec4 wv = vec4(w_lds[buf][c][ty], w_lds[buf][c][ty + 16],
+                                 w_lds[buf][c][ty + 32], w_lds[buf][c][ty + 48]);
+            const vec4 xv = vec4(x_lds[buf][c][tx], x_lds[buf][c][tx + 16],
+                                 x_lds[buf][c][tx + 32], x_lds[buf][c][tx + 48]);
+            acc[0] = fma(vec4(wv.x), xv, acc[0]);
+            acc[1] = fma(vec4(wv.y), xv, acc[1]);
+            acc[2] = fma(vec4(wv.z), xv, acc[2]);
+            acc[3] = fma(vec4(wv.w), xv, acc[3]);
+        }
+#endif
+
+        if (next_step < total_steps) {
+            const int nbuf = buf ^ 1;
+            [[unroll]] for (int u = 0; u < 4; ++u) {
+                const int c = lc + 4 * u;
+                x_lds[nbuf][c][lt] = rx[u];
+                w_lds[nbuf][c][lt] = rw[u];
+            }
+            buf = nbuf;
+            barrier();
+        }
+    }
+
+    // Epilogue: fused bias + 100% coalesced writes along output time!
+    const int y_b = b * pc.C_out * pc.out_len;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        const int n = n0 + ty + 16 * i;
+        if (n < pc.C_out) {
+            const float bv = pc.has_bias != 0 ? bias[n] : 0.0;
+            const int row = y_b + n * pc.out_len;
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const int t = t0 + tx + 16 * j;
+                if (t < pc.out_len) {
+                    y[row + t] = acc[i][j] + bv;
+                }
+            }
+        }
+    }
+}

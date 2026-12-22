@@ -1,0 +1,24 @@
+#version 450
+// Unpack phase-split ConvTranspose1d matmul output P [Q_rows, S * N] + optional bias [N]
+// into Y [B, N, out] starting at output time t_start..t_start+t_count-1 (at offset dst).
+// Grid: (ceildiv(t_count, 256), N, 1). Coalesced writes along output time t!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer P { float p[]; };
+layout(std430, binding = 1) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Push {
+    int t_count, N, S, pad0, q0, t_start, out_len, dst, has_bias;
+} pc;
+
+void main() {
+    const int dt = int(gl_GlobalInvocationID.x);
+    const int n = int(gl_WorkGroupID.y);
+    if (dt >= pc.t_count || n >= pc.N) return;
+    const int t = pc.t_start + dt;
+    const int u = t + pc.pad0;
+    const int r = u / pc.S - pc.q0;
+    const int phase = u - (r + pc.q0) * pc.S;
+    float v = p[(r * pc.S + phase) * pc.N + n];
+    if (pc.has_bias != 0) v += bias[n];
+    y[pc.dst + n * pc.out_len + t] = v;
+}

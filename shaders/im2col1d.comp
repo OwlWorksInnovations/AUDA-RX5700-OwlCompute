@@ -1,0 +1,28 @@
+#version 450
+// x [C, L] -> rows t0..t0+rows-1 of a [rows, K*C] matrix, so that a 1-D convolution is one matmul.
+// Grid: (ceildiv(C, 32), ceildiv(rows, 8), K) or (ceildiv(rows, 32), ceildiv(C, 8), K).
+// Here: x-axis = r (0..rows-1, coalesced reads of x[c*L + s]), y-axis = c (0..C-1), z-axis = k (0..K-1).
+// Zero integer divisions!
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Push {
+    int rows, C, L, K, stride, dil, pad, transposed, t0;
+} pc;
+
+void main() {
+    const int r = int(gl_GlobalInvocationID.x);
+    const int c = int(gl_GlobalInvocationID.y);
+    const int k = int(gl_WorkGroupID.z);
+    if (r >= pc.rows || c >= pc.C || k >= pc.K) return;
+    const int t = r + pc.t0;
+    int s;
+    if (pc.transposed == 0) {
+        s = t * pc.stride + k * pc.dil - pc.pad;
+    } else {
+        s = t + pc.pad - k * pc.dil;
+        s = (s >= 0 && (s % pc.stride) == 0) ? (s / pc.stride) : -1;
+    }
+    const int cols = pc.K * pc.C;
+    y[r * cols + k * pc.C + c] = (s >= 0 && s < pc.L) ? x[c * pc.L + s] : 0.0;
+}

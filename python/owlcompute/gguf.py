@@ -112,6 +112,13 @@ class GGUFFile:
                 sz = struct.calcsize(fmt)
                 vals = list(struct.unpack_from(f"<{count}{fmt[1:]}", self._mm, pos))
                 return vals, pos + count * sz
+            if elem_type == 8:  # strings (vocab and merges: hundreds of thousands)
+                mm, u64, vals = self._mm, struct.Struct("<Q").unpack_from, []
+                for _ in range(count):
+                    end = pos + 8 + u64(mm, pos)[0]
+                    vals.append(mm[pos + 8:end].decode("utf-8", errors="replace"))
+                    pos = end
+                return vals, pos
             vals = []
             for _ in range(count):
                 v, pos = self._read_val(elem_type, pos)
@@ -262,6 +269,25 @@ def dequant_row_q6_k(row_bytes: np.ndarray) -> np.ndarray:
     return out.reshape(-1)
 
 
+def sample_top_p(logits: np.ndarray, temperature: float, top_p: float,
+                 rng: np.random.Generator) -> int:
+    """Nucleus sampling without sorting the vocabulary.
+
+    Tokens with p <= (1 - top_p) / vocab hold less than 1 - top_p together, so the nucleus lies
+    entirely among the rest: usually a few hundred candidates instead of 150-250K."""
+    z = np.asarray(logits, dtype=np.float32)
+    p = np.exp((z - z.max()) / np.float32(temperature))
+    total = float(p.sum(dtype=np.float64))
+    idx = np.flatnonzero(p > max(0.0, 1.0 - top_p) * total / p.size)
+    q = p[idx].astype(np.float64)
+    order = np.argsort(-q)
+    cdf = np.cumsum(q[order])
+    cut = min(int(np.searchsorted(cdf, top_p * total)) + 1, order.size)
+    r = rng.random() * cdf[cut - 1]
+    pick = min(int(np.searchsorted(cdf[:cut], r, side="right")), cut - 1)
+    return int(idx[order[pick]])
+
+
 class GGUFLinear:
     """Quantized linear projection on GPU with optional bias and LoRA overlay."""
 
@@ -323,6 +349,19 @@ class GGUFLinear:
         return y
 
 
+def _peek_arch(path: str | Path) -> str:
+    """general.architecture without parsing the vocabulary (writers put it first)."""
+    with Path(path).open("rb") as f:
+        head = f.read(4096)
+    key = b"general.architecture"
+    if head[:4] == b"GGUF" and head[24:52] == struct.pack("<Q", len(key)) + key:
+        vtype, n = struct.unpack_from("<IQ", head, 52)
+        if vtype == 8 and 64 + n <= len(head):
+            return head[64:64 + n].decode("utf-8", errors="replace")
+    with GGUFFile(path) as gf:
+        return str(gf.meta.get("general.architecture", ""))
+
+
 class GGUFLayer:
     def __init__(self, ctx: owl.Context, gf: GGUFFile, idx: int, max_seq: int,
                  kv_heads: int, head_dim: int):
@@ -353,8 +392,7 @@ class GGUFModel:
 
     def __new__(cls, ctx=None, gguf_path=None, *args, **kwargs):
         if cls is GGUFModel and gguf_path is not None:
-            with GGUFFile(gguf_path) as gf:
-                arch = str(gf.meta.get("general.architecture", ""))
+            arch = _peek_arch(gguf_path)
             if arch == "qwen35":
                 from owlcompute.qwen35 import Qwen35GGUFModel
                 return super().__new__(Qwen35GGUFModel)
@@ -440,6 +478,7 @@ class GGUFModel:
     }
 
     def _apply_lora_layer(self, idx: int, attr: str, a: np.ndarray, b: np.ndarray, sc: float) -> bool:
+        self._prefix_ids = ()
         lin = getattr(self.layers[idx], attr)
         lin.set_lora(self.ctx, a, b, sc)
         if self._runner is not None and attr in self._RUNNER_SLOTS:
@@ -449,6 +488,7 @@ class GGUFModel:
 
     def clear_lora(self) -> None:
         """Detach all LoRA adapters from every layer and the C++ runner."""
+        self._prefix_ids = ()
         for i, layer in enumerate(self.layers):
             for attr, slot in self._RUNNER_SLOTS.items():
                 lin = getattr(layer, attr, None)
@@ -649,8 +689,32 @@ class GGUFModel:
         resolved = self._resolve_gguf_target(base)
         return resolved[2] if resolved is not None else None
 
+    # Tokens whose cache entries generate() may reuse; anything else that resets the cache
+    # (or changes the weights) clears it.
+    _prefix_ids: Sequence[int] = ()
+
     def reset_cache(self) -> None:
         self.pos = 0
+        self._prefix_ids = ()
+
+    def _reuse_prefix(self, ids: Sequence[int]) -> int:
+        """Rewind to the longest cached prefix of ids and return its length (< len(ids))."""
+        n, limit = 0, min(len(self._prefix_ids), len(ids) - 1)
+        while n < limit and self._prefix_ids[n] == ids[n]:
+            n += 1
+        # Later positions are about to be overwritten, even if this call then fails.
+        self._prefix_ids = list(self._prefix_ids[:n])
+        self.pos = n
+        return n
+
+    def _remember_prompt(self, ids: Sequence[int]) -> None:
+        """Called right after the prompt is prefilled."""
+        self._prefix_ids = list(ids)
+
+    def _remember_output(self, out: Sequence[int]) -> None:
+        """Generated tokens that were fed back are cached too (positions 0 .. pos - 1)."""
+        n = len(self._prefix_ids)
+        self._prefix_ids = list(self._prefix_ids) + list(out[:max(0, self.pos - n)])
 
     def _embed(self, ids: Sequence[int]) -> owl.Tensor:
         if self._emb_gpu is not None:
@@ -689,6 +753,10 @@ class GGUFModel:
                 chunk = ids[off:off + 512]
                 logits = self._runner.prefill(chunk, self.pos, self.vocab)
                 self.pos += len(chunk)
+            return logits
+        if self._runner is not None and not self._has_lora:
+            logits = self._runner.decode_logits(ids[0], pos0, self.vocab)
+            self.pos += 1
             return logits
         h = self._embed(ids)
         for layer in self.layers:
@@ -742,12 +810,17 @@ class GGUFModel:
                  on_token: Optional[Callable[[int], None]] = None,
                  select_token: Optional[Callable[[np.ndarray, List[int]], int]] = None
                  ) -> Tuple[List[int], float, float]:
-        """Generate tokens with KV cache. Returns (new_ids, prefill_tok_s, decode_tok_s)."""
-        self.reset_cache()
+        """Generate tokens with KV cache. Returns (new_ids, prefill_tok_s, decode_tok_s).
+
+        A prompt that starts like the previous call's (a growing chat, a shared system prompt)
+        only prefills the part that differs."""
         stops = set(stop_ids) if stop_ids is not None else {self.eos_id}
         t0 = time.perf_counter()
-        logits = self.forward(prompt_ids)
+        reused = self._reuse_prefix(prompt_ids)
+        n_prefill = len(prompt_ids) - reused
+        logits = self.forward(prompt_ids[reused:])
         t_pre = time.perf_counter() - t0
+        self._remember_prompt(prompt_ids)
 
         out: List[int] = []
         t_dec0 = time.perf_counter()
@@ -781,22 +854,14 @@ class GGUFModel:
                     if stopped:
                         break
             t_dec = time.perf_counter() - t_dec0
-            pre_tps = len(prompt_ids) / max(t_pre, 1e-9)
+            self._remember_output(out)
+            pre_tps = n_prefill / max(t_pre, 1e-9)
             dec_tps = max(len(out) - 1, 1) / max(t_dec, 1e-9)
             return out, pre_tps, dec_tps
 
         for _ in range(max_new_tokens):
             if select_token is None and temperature > 0.0:
-                z = (logits - np.max(logits)) / temperature
-                p = np.exp(z)
-                p /= p.sum()
-                order = np.argsort(-p)
-                cdf = np.cumsum(p[order])
-                cut = int(np.searchsorted(cdf, top_p)) + 1
-                idx = order[:max(1, cut)]
-                probs = p[idx]
-                probs /= probs.sum()
-                nxt = int(rng.choice(idx, p=probs))
+                nxt = sample_top_p(logits, temperature, top_p, rng)
             if nxt in stops:
                 break
             out.append(nxt)
@@ -817,6 +882,7 @@ class GGUFModel:
                 elif temperature <= 0.0:
                     nxt = int(np.argmax(logits))
         t_dec = time.perf_counter() - t_dec0
-        pre_tps = len(prompt_ids) / max(t_pre, 1e-9)
+        self._remember_output(out)
+        pre_tps = n_prefill / max(t_pre, 1e-9)
         dec_tps = max(len(out) - 1, 1) / max(t_dec, 1e-9)
         return out, pre_tps, dec_tps

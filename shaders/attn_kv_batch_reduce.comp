@@ -1,0 +1,41 @@
+#version 450
+// Reduce Split-K causal attention partials (head_dim 64) -> fp16 or fp32 output.
+// Grid: (B*T, H, 1), local_size = (32, 1, 1).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PartO { vec2 po[]; };
+layout(std430, binding = 1) readonly buffer PartML { vec2 pml[]; };
+layout(std430, binding = 2) writeonly buffer ORaw { uint o_raw[]; };
+
+layout(push_constant) uniform Push {
+    int H, splits, C, out_f16;
+} pc;
+
+void main() {
+    const int lane = int(gl_LocalInvocationID.x);
+    const int row = int(gl_WorkGroupID.x);
+    const int h = int(gl_WorkGroupID.y);
+    const int hc = pc.C >> 1;
+
+    float m_all = -1e30;
+    for (int s = 0; s < pc.splits; ++s) {
+        m_all = max(m_all, pml[(row * pc.splits + s) * pc.H + h].x);
+    }
+    float l_all = 0.0;
+    vec2 o_all = vec2(0.0);
+    for (int s = 0; s < pc.splits; ++s) {
+        const int sh = (row * pc.splits + s) * pc.H + h;
+        const vec2 ml = pml[sh];
+        const float w = exp2(ml.x - m_all);
+        l_all += ml.y * w;
+        o_all += po[sh * 32 + lane] * w;
+    }
+    const vec2 res = o_all * (1.0 / l_all);
+    const int idx = row * hc + h * 32 + lane;
+    if (pc.out_f16 != 0) {
+        o_raw[idx] = packHalf2x16(res);
+    } else {
+        o_raw[idx * 2] = floatBitsToUint(res.x);
+        o_raw[idx * 2 + 1] = floatBitsToUint(res.y);
+    }
+}

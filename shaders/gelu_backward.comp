@@ -17,7 +17,7 @@ void main() {
     const float v = x[i];
     const float c = 0.7978845608028654;
     const float u = c * (v + 0.044715 * v * v * v);
-    const float t = tanh(u);
+    const float t = tanh(clamp(u, -16.0, 16.0));  // see gelu.comp
     const float du = c * (1.0 + 3.0 * 0.044715 * v * v);
     const float grad = 0.5 * (1.0 + t) + 0.5 * v * (1.0 - t * t) * du;
     dx[i] = dy[i] * grad;

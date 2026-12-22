@@ -763,6 +763,18 @@ int owl_context_memory(OwlContext* ctx, uint64_t* allocated, uint64_t* pooled) {
   return 0;
 }
 
+int owl_context_trim(OwlContext* ctx, uint64_t keep_bytes) {
+  if (!ctx || !ctx->ctx) return -1;
+  try {
+    ctx->ctx->flush();
+    ctx->ctx->trim_pool(keep_bytes);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e);
+    return -1;
+  }
+}
+
 OwlTensor* owl_matmul_gguf(OwlTensor* a, OwlTensor* w, int64_t N, int64_t K, int ggml_type,
                            OwlTensor* bias) {
   OWL_CAPI_TRY(check_tensor(a) && check_tensor(w),

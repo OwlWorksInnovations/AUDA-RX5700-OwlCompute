@@ -1,0 +1,37 @@
+#version 450
+// 32x32 LDS-tiled transpose [rows, N] -> [N, out] (at offset dst) with fused optional bias[N].
+// Grid: (ceildiv(N, 32), ceildiv(rows, 32), 1), local_size = (32, 8, 1).
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer P { float p[]; };
+layout(std430, binding = 1) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Push {
+    int rows, N, out_len, dst, has_bias;
+} pc;
+
+shared float tile[32][33];
+
+void main() {
+    const int tx = int(gl_LocalInvocationID.x);
+    const int ty = int(gl_LocalInvocationID.y);
+    const int n0 = int(gl_WorkGroupID.x) * 32;
+    const int r0 = int(gl_WorkGroupID.y) * 32;
+
+    const int n_in = n0 + tx;
+    const float bv = (pc.has_bias != 0 && n_in < pc.N) ? bias[n_in] : 0.0;
+    for (int u = 0; u < 32; u += 8) {
+        const int r_in = r0 + ty + u;
+        tile[ty + u][tx] = (r_in < pc.rows && n_in < pc.N) ? (p[r_in * pc.N + n_in] + bv) : 0.0;
+    }
+    barrier();
+
+    const int r_out = r0 + tx;
+    if (r_out < pc.rows) {
+        for (int u = 0; u < 32; u += 8) {
+            const int n_out = n0 + ty + u;
+            if (n_out < pc.N) {
+                y[pc.dst + n_out * pc.out_len + r_out] = tile[tx][ty + u];
+            }
+        }
+    }
+}

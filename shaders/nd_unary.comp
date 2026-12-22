@@ -1,0 +1,46 @@
+#version 450
+// Elementwise unary ops with 2D grid support (handles >16.7M elements).
+// Grid: (min(groups, 65280), ceildiv(groups, 65280), 1), local_size = (256, 1, 1).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Push {
+    int n, op;
+    float alpha, beta;
+} pc;
+
+float erf_(float v) {  // Numerical Recipes erfc, relative error below 1.2e-7
+    const float z = abs(v), t = 1.0 / (1.0 + 0.5 * z);
+    const float r = t * exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 +
+        t * (0.09678418 + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 +
+        t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))));
+    return v >= 0.0 ? 1.0 - r : r - 1.0;
+}
+
+void main() {
+    const int i = int(gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x) +
+                  int(gl_WorkGroupID.y) * 65280 * 256;
+    if (i >= pc.n) return;
+    const float v = x[i];
+    float o;
+    switch (pc.op) {
+        case 0: o = sin(v); break;
+        case 1: o = cos(v); break;
+        case 2: o = tanh(clamp(v, -16.0, 16.0)); break;
+        case 3: o = v > 20.0 ? v : log(1.0 + exp(v)); break;  // softplus
+        case 4: o = abs(v) > 9.0 ? sign(v) : erf_(v); break;
+        case 5: o = 1.0 / (1.0 + exp(-v)); break;
+        case 6: o = v < 0.0 ? pc.alpha * v : v; break;        // leaky relu
+        case 7: o = v < 0.0 ? pc.alpha * (exp(v) - 1.0) : v; break;  // elu
+        case 8: o = exp(v); break;
+        case 9: o = abs(v); break;
+        case 10: o = floor(v); break;                         // floor
+        case 11: o = clamp(v, pc.alpha, pc.beta); break;      // clip
+        case 12: o = v == 0.0 ? 1.0 : 0.0; break;             // logical not
+        case 13: o = sqrt(v); break;                          // sqrt
+        case 14: o = -v; break;                               // neg
+        case 15: o = 1.0 / v; break;                          // reciprocal
+        default: o = v; break;
+    }
+    y[i] = o;
+}

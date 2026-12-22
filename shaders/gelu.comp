@@ -14,6 +14,7 @@ void main() {
     const uint i = gl_GlobalInvocationID.x;
     if (i >= uint(pc.n)) return;
     const float v = x[i];
-    const float u = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+    // tanh() of a large argument overflows to NaN on RDNA1; it is +-1 long before 16.
+    const float u = clamp(0.7978845608028654 * (v + 0.044715 * v * v * v), -16.0, 16.0);
     y[i] = 0.5 * v * (1.0 + tanh(u));
 }

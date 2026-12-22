@@ -57,6 +57,9 @@ _lib.owl_context_flush.argtypes = [ctypes.c_void_p]
 _lib.owl_context_flush.restype = ctypes.c_int
 _lib.owl_context_submit.argtypes = [ctypes.c_void_p]
 _lib.owl_context_submit.restype = ctypes.c_int
+if hasattr(_lib, "owl_context_trim"):
+    _lib.owl_context_trim.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    _lib.owl_context_trim.restype = ctypes.c_int
 _lib.owl_context_memory.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64),
                                     ctypes.POINTER(ctypes.c_uint64)]
 _lib.owl_context_reset_profile.argtypes = [ctypes.c_void_p]
@@ -210,6 +213,13 @@ class Context:
         a, p = ctypes.c_uint64(), ctypes.c_uint64()
         _check_rc(_lib.owl_context_memory(self._ptr, ctypes.byref(a), ctypes.byref(p)), "memory")
         return a.value, p.value
+
+    def trim(self, keep_bytes: int = 0) -> None:
+        """Finish recorded work and give pooled buffers back to the driver, keeping at
+        most ``keep_bytes``. Useful between inputs of different lengths, whose buffers
+        never fit each other. Does nothing with a library built before this call existed."""
+        if hasattr(_lib, "owl_context_trim"):
+            _check_rc(_lib.owl_context_trim(self._ptr, int(keep_bytes)), "trim")
 
     def debug_dispatch(self, shader: str, tensors, push: bytes, groups) -> None:
         """Dispatch an embedded shader by name (benchmarks/experiments only):
